@@ -39,4 +39,5 @@ type InitArgs struct {
 	UID    uint64
 	UserID string
 	Conn   net.Conn
+	Agent  Session
 }
