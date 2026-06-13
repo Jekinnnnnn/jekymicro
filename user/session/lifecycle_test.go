@@ -21,8 +21,12 @@ func TestSessionLifecycle_StartStop(t *testing.T) {
 	if err := lc.Start(context.Background(), s); err != nil {
 		t.Fatal(err)
 	}
-	if s.state.Status() != StatusListening {
-		t.Fatalf("expected Listening, got %v", s.state.Status())
+	if s.state.Status() != StatusInit {
+		t.Fatalf("expected Init, got %v", s.state.Status())
+	}
+	// Simulate registration transition.
+	if _, ok := s.State().Transition(StatusInit, StatusListening); !ok {
+		t.Fatal("expected transition to Listening")
 	}
 	if err := lc.Stop(s, false); err != nil {
 		t.Fatal(err)
@@ -66,13 +70,21 @@ func TestSessionLifecycle_Relogin(t *testing.T) {
 	lc := &SessionLifecycle{Logger: zap.NewNop()}
 	s.SetLifecycle(lc)
 	_ = lc.Start(context.Background(), s)
+	if _, ok := s.State().Transition(StatusInit, StatusListening); !ok {
+		t.Fatal("expected transition to Listening")
+	}
 
 	newConn := testutil.NewMockConn()
 	if err := lc.Relogin(s, newConn); err != nil {
 		t.Fatal(err)
 	}
-	// Give changeConn time to swap.
-	time.Sleep(200 * time.Millisecond)
+	// Poll until conn is swapped.
+	for i := 0; i < 100; i++ {
+		if s.Conn() == newConn {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if s.Conn() != newConn {
 		t.Fatal("expected conn to be swapped")
 	}

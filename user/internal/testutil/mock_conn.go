@@ -23,6 +23,9 @@ func (m *MockConn) Read(p []byte) (n int, err error) {
 	if m.closed && m.readBuf.Len() == 0 {
 		return 0, errors.New("closed")
 	}
+	if m.readBuf.Len() == 0 {
+		return 0, nil
+	}
 	return m.readBuf.Read(p)
 }
 

@@ -28,10 +28,11 @@ type SessionLifecycle struct {
 	Cyclic func(ctx context.Context, s *DefaultSession)
 }
 
-// Start begins the session lifecycle. It blocks until the session is stopped.
-// Callers usually invoke it in a goroutine.
+// Start begins the session lifecycle. It expects the session to be in StatusInit.
+// Callers usually invoke it in a goroutine. The session transitions to
+// StatusListening later via Service.RegisterAgent.
 func (lc *SessionLifecycle) Start(parentCtx context.Context, s *DefaultSession) error {
-	if _, ok := s.state.Transition(StatusInit, StatusListening); !ok {
+	if s.state.Status() != StatusInit {
 		return errors.New("session not in init state")
 	}
 	s.ctx, s.cancel = context.WithCancel(parentCtx)
