@@ -25,14 +25,10 @@ type DBClient interface {
 
 type LoginTracker interface {
 	FinishLogin(agent Session)
-	FinishLogout(agent Session)
-	RenewLoginService(agent Session) error
 }
 
 type AuthSender func(ctx context.Context, agent Session, reconnect bool, sequence uint64) error
-type KickoutSender func(ctx context.Context, agent Session, code uint32) error
 type AgentLoader func(ctx context.Context, agent Session, args InitArgs) (isNew bool, err error)
-type AgentSaver func(ctx context.Context, agent Session) error
 type CyclicTrigger func(ctx context.Context, agent Session)
 
 type InitArgs struct {

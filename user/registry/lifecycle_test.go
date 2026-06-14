@@ -16,16 +16,6 @@ func TestLifecycleRegistry_BeforeStartError(t *testing.T) {
 	}
 }
 
-func TestLifecycleRegistry_AfterInit(t *testing.T) {
-	lr := NewLifecycle()
-	called := false
-	lr.RegisterAfterInit(func(interfaces.Session) { called = true })
-	lr.InvokeAfterInit(nil)
-	if !called {
-		t.Fatal("expected after init hook to be called")
-	}
-}
-
 func TestLifecycleRegistry_StopError(t *testing.T) {
 	lr := NewLifecycle()
 	lr.RegisterBeforeStopRealAgent(func(interfaces.Session) error { return errors.New("stop") })

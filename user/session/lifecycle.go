@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net"
 	"runtime/debug"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jekymicro/jekymicro/protocol"
@@ -23,114 +25,181 @@ type serviceMsg struct {
 
 // SessionLifecycle manages the goroutines for a single session.
 type SessionLifecycle struct {
-	Logger *zap.Logger
-	// Cyclic is called on each ticker tick.
-	Cyclic func(ctx context.Context, s *DefaultSession)
+	Logger        *zap.Logger
+	Cyclic        func(ctx context.Context, s *DefaultSession)
+	OnConnChange  func(s *DefaultSession, oldConn, newConn net.Conn)
+	ClientChSize  int
+	ServiceChSize int
+
+	started  atomic.Bool
+	stopOnce sync.Once
+	stopCh   chan struct{}
+	ctx      context.Context
+	cancel   context.CancelFunc
+	clientCh chan clientMsg
+	serviceCh    chan serviceMsg
+	newConnCh    chan net.Conn
+	ticker       *time.Ticker
+	readerStopCh chan struct{}
+	done         chan struct{}
+	wg           sync.WaitGroup
 }
 
 // Start begins the session lifecycle. It expects the session to be in StatusInit.
-// Callers usually invoke it in a goroutine. The session transitions to
-// StatusListening later via Service.RegisterAgent.
+// Callers usually invoke it directly; Start launches goroutines and returns.
 func (lc *SessionLifecycle) Start(parentCtx context.Context, s *DefaultSession) error {
+	if !lc.started.CompareAndSwap(false, true) {
+		return errors.New("lifecycle already started")
+	}
 	if s.state.Status() != StatusInit {
+		lc.started.Store(false)
 		return errors.New("session not in init state")
 	}
-	s.ctx, s.cancel = context.WithCancel(parentCtx)
-	s.clientCh = make(chan clientMsg, 32)
-	s.serviceCh = make(chan serviceMsg, 8)
-	s.newConnCh = make(chan net.Conn, 1)
-	s.ticker = time.NewTicker(time.Second)
-	s.wg.Add(1)
+	lc.ctx, lc.cancel = context.WithCancel(parentCtx)
+	clientChSize := lc.ClientChSize
+	if clientChSize <= 0 {
+		clientChSize = 256
+	}
+	serviceChSize := lc.ServiceChSize
+	if serviceChSize <= 0 {
+		serviceChSize = 64
+	}
+	lc.clientCh = make(chan clientMsg, clientChSize)
+	lc.serviceCh = make(chan serviceMsg, serviceChSize)
+	lc.newConnCh = make(chan net.Conn, 1)
+	lc.stopCh = make(chan struct{})
+	lc.ticker = time.NewTicker(time.Second)
+	lc.readerStopCh = make(chan struct{})
+	lc.done = make(chan struct{})
+
+	lc.wg.Add(1)
 	go lc.mainLoop(s)
-	s.wg.Add(1)
-	go lc.readClientMessage(s)
+	lc.wg.Add(1)
+	go lc.readClientMessage(s, lc.readerStopCh)
 	return nil
 }
 
 // Stop shuts down the session lifecycle and waits for goroutines to exit.
-func (lc *SessionLifecycle) Stop(s *DefaultSession, outsideUnregister bool) error {
-	if outsideUnregister {
-		// ignore
+func (lc *SessionLifecycle) Stop(s *DefaultSession) error {
+	if !lc.started.CompareAndSwap(true, false) {
+		return nil
 	}
 	status := s.state.Status()
 	if status == StatusClosing || status == StatusSleep {
+		<-lc.done
 		return nil
 	}
+
+	transitioned := false
 	if status == StatusChangingConn {
-		if _, ok := s.state.Transition(StatusChangingConn, StatusClosing); !ok {
-			return nil
+		_, transitioned = s.state.Transition(StatusChangingConn, StatusClosing)
+	} else {
+		_, transitioned = s.state.Transition(StatusListening, StatusClosing)
+		if !transitioned {
+			_, transitioned = s.state.Transition(StatusInit, StatusClosing)
 		}
-	} else if _, ok := s.state.Transition(StatusListening, StatusClosing); !ok {
-		if _, ok := s.state.Transition(StatusInit, StatusClosing); !ok {
-			return errors.New("session could not transition to closing")
-		}
 	}
-	if s.cancel != nil {
-		s.cancel()
+
+	lc.stopOnce.Do(func() { close(lc.stopCh) })
+	lc.cancel()
+	lc.ticker.Stop()
+
+	<-lc.done
+	if !transitioned {
+		return errors.New("session could not transition to closing")
 	}
-	if s.ticker != nil {
-		s.ticker.Stop()
-	}
-	s.wg.Wait()
 	return nil
+}
+
+// Wait blocks until the lifecycle has stopped.
+func (lc *SessionLifecycle) Wait() {
+	d := lc.done
+	if d == nil {
+		return
+	}
+	<-d
 }
 
 // Relogin hands a new connection to the session mainLoop.
 func (lc *SessionLifecycle) Relogin(s *DefaultSession, conn net.Conn) error {
+	if !lc.started.Load() {
+		_ = conn.Close()
+		return errors.New("lifecycle not started")
+	}
 	select {
-	case s.newConnCh <- conn:
+	case lc.newConnCh <- conn:
 		return nil
-	case <-s.ctx.Done():
-		return s.ctx.Err()
+	case <-lc.stopCh:
+		_ = conn.Close()
+		return errors.New("lifecycle stopped")
 	}
 }
 
 func (lc *SessionLifecycle) mainLoop(s *DefaultSession) {
-	defer s.wg.Done()
+	defer lc.wg.Done()
+	defer close(lc.done)
+	defer func() { close(lc.readerStopCh) }()
 	defer func() {
 		if r := recover(); r != nil {
 			lc.log("mainLoop panic", r)
-			_ = lc.Stop(s, false)
 		}
 	}()
 	for {
 		select {
-		case <-s.ctx.Done():
+		case <-lc.ctx.Done():
 			return
-		case cm := <-s.clientCh:
-			_ = s.Send(s.ctx, cm.base)
-		case sm := <-s.serviceCh:
-			_ = s.Send(s.ctx, sm.base)
-		case conn := <-s.newConnCh:
-			lc.changeConn(s, conn)
-		case <-s.ticker.C:
+		case <-lc.stopCh:
+			return
+		case cm := <-lc.clientCh:
+			_ = s.Send(lc.ctx, cm.base)
+		case sm := <-lc.serviceCh:
+			_ = s.Send(lc.ctx, sm.base)
+		case conn := <-lc.newConnCh:
+			if !lc.changeConn(s, conn) {
+				_ = conn.Close()
+			}
+		case <-lc.ticker.C:
 			if lc.Cyclic != nil {
-				lc.Cyclic(s.ctx, s)
+				lc.Cyclic(lc.ctx, s)
 			}
 		}
 	}
 }
 
-func (lc *SessionLifecycle) changeConn(s *DefaultSession, conn net.Conn) {
+// changeConn swaps the connection and returns true on success.
+func (lc *SessionLifecycle) changeConn(s *DefaultSession, conn net.Conn) bool {
 	if _, ok := s.state.Transition(StatusListening, StatusChangingConn); !ok {
-		return
+		return false
 	}
+
+	oldStopCh := lc.readerStopCh
+	lc.readerStopCh = make(chan struct{})
+
 	oldConn := s.Conn()
 	s.SetConn(conn)
+	if lc.OnConnChange != nil {
+		lc.OnConnChange(s, oldConn, conn)
+	}
 	if oldConn != nil {
 		go func() { _ = oldConn.Close() }()
 	}
-	s.wg.Add(1)
-	go lc.readClientMessage(s)
+
+	lc.wg.Add(1)
+	go lc.readClientMessage(s, lc.readerStopCh)
+
+	// Unblock the old reader promptly.
+	close(oldStopCh)
+
 	s.state.Transition(StatusChangingConn, StatusListening)
+	return true
 }
 
-func (lc *SessionLifecycle) readClientMessage(s *DefaultSession) {
-	defer s.wg.Done()
+func (lc *SessionLifecycle) readClientMessage(s *DefaultSession, stopCh chan struct{}) {
+	defer lc.wg.Done()
 	defer func() {
 		if r := recover(); r != nil {
 			lc.log("readClientMessage panic", r)
-			_ = lc.Stop(s, false)
+			_ = lc.Stop(s)
 		}
 	}()
 	conn := s.Conn()
@@ -141,7 +210,9 @@ func (lc *SessionLifecycle) readClientMessage(s *DefaultSession) {
 	var leftover []byte
 	for {
 		select {
-		case <-s.ctx.Done():
+		case <-lc.ctx.Done():
+			return
+		case <-stopCh:
 			return
 		default:
 		}
@@ -149,7 +220,7 @@ func (lc *SessionLifecycle) readClientMessage(s *DefaultSession) {
 		if err != nil {
 			// Connection closed or error: stop the session unless we are already changing.
 			if s.state.Status() != StatusChangingConn {
-				_ = lc.Stop(s, false)
+				_ = lc.Stop(s)
 			}
 			return
 		}
@@ -161,14 +232,16 @@ func (lc *SessionLifecycle) readClientMessage(s *DefaultSession) {
 		packets, rem, err := protocol.SplitPackets(data)
 		if err != nil {
 			lc.log("split packets failed", err)
-			_ = lc.Stop(s, false)
+			_ = lc.Stop(s)
 			return
 		}
 		leftover = rem
 		for _, p := range packets {
 			select {
-			case s.clientCh <- clientMsg{base: p}:
-			case <-s.ctx.Done():
+			case lc.clientCh <- clientMsg{base: p}:
+			case <-lc.ctx.Done():
+				return
+			case <-stopCh:
 				return
 			}
 		}

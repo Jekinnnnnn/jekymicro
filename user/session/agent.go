@@ -6,11 +6,10 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/asim/go-micro/v3/client"
 	"github.com/jekymicro/jekymicro/protocol"
-	"github.com/jekymicro/jekymicro/user/interfaces"
+	"github.com/jekymicro/jekymicro/user/internal/db"
 	usernet "github.com/jekymicro/jekymicro/user/net"
 )
 
@@ -22,26 +21,14 @@ type DefaultSession struct {
 	data      sync.Map
 	state     *StateMachine
 	worker    atomic.Value // *usernet.WriteWorker
-	dbClient  interfaces.DBClient
-	dbService string
-	lifecycle *SessionLifecycle
 
-	// Lifecycle internals, managed by SessionLifecycle.
-	ctx       context.Context
-	cancel    context.CancelFunc
-	clientCh  chan clientMsg
-	serviceCh chan serviceMsg
-	newConnCh chan net.Conn
-	ticker    *time.Ticker
-	wg        sync.WaitGroup
+	lifecycle atomic.Value // *SessionLifecycle
 }
 
 // New creates a new DefaultSession bound to conn.
-func New(conn net.Conn, db interfaces.DBClient, dbService string) *DefaultSession {
+func New(conn net.Conn) *DefaultSession {
 	s := &DefaultSession{
-		state:     NewStateMachine(),
-		dbClient:  db,
-		dbService: dbService,
+		state: NewStateMachine(),
 	}
 	if conn != nil {
 		s.conn.Store(conn)
@@ -50,7 +37,17 @@ func New(conn net.Conn, db interfaces.DBClient, dbService string) *DefaultSessio
 }
 
 // SetLifecycle binds the session to a lifecycle manager.
-func (s *DefaultSession) SetLifecycle(lc *SessionLifecycle) { s.lifecycle = lc }
+func (s *DefaultSession) SetLifecycle(lc *SessionLifecycle) {
+	s.lifecycle.Store(lc)
+}
+
+func (s *DefaultSession) lifecyclePtr() *SessionLifecycle {
+	v := s.lifecycle.Load()
+	if v == nil {
+		return nil
+	}
+	return v.(*SessionLifecycle)
+}
 
 // SetUID sets the agent UID.
 func (s *DefaultSession) SetUID(uid uint64) { s.uid.Store(uid) }
@@ -89,26 +86,21 @@ func (s *DefaultSession) Conn() net.Conn {
 func (s *DefaultSession) Send(ctx context.Context, base *protocol.Base) error {
 	w := s.worker.Load()
 	if w == nil {
-		conn := s.Conn()
-		if conn == nil {
-			return errors.New("no connection")
-		}
-		data, err := protocol.Marshal(base)
-		if err != nil {
-			return err
-		}
-		_, err = conn.Write(data)
-		return err
+		return errors.New("no write worker bound")
 	}
-	return w.(*usernet.WriteWorker).Send(ctx, s.Conn(), base)
+	worker, ok := w.(*usernet.WriteWorker)
+	if !ok || worker == nil {
+		return errors.New("no write worker bound")
+	}
+	return worker.Send(ctx, s.Conn(), base)
 }
 
-// CallDB performs a synchronous DB query through the injected DBClient.
+// CallDB performs a synchronous DB query through the configured DBClient.
 func (s *DefaultSession) CallDB(ctx context.Context, queryType uint32, args []byte, opts ...client.CallOption) ([]byte, error) {
-	if s.dbClient == nil {
+	if db.Client() == nil {
 		return nil, errors.New("db client not configured")
 	}
-	return s.dbClient.Query(ctx, s.dbService, queryType, args, opts...)
+	return db.Client().Query(ctx, db.Service(), queryType, args, opts...)
 }
 
 // GetData returns session-scoped data.
@@ -122,16 +114,37 @@ func (s *DefaultSession) SetData(key string, val interface{}) { s.data.Store(key
 
 // Close stops the session lifecycle.
 func (s *DefaultSession) Close() error {
-	if s.lifecycle == nil {
+	lc := s.lifecyclePtr()
+	if lc == nil {
 		return errors.New("session has no lifecycle")
 	}
-	return s.lifecycle.Stop(s, false)
+	return lc.Stop(s)
+}
+
+// Reset clears identity and data so the session can be reused from a pool.
+// It must only be called while the session has no active lifecycle.
+func (s *DefaultSession) Reset(conn net.Conn, uid uint64, userID string) {
+	s.uid.Store(uid)
+	s.userID.Store(userID)
+	s.conn.Store(conn)
+	s.worker.Store((*usernet.WriteWorker)(nil))
+	s.data.Range(func(key, _ interface{}) bool {
+		s.data.Delete(key)
+		return true
+	})
+	s.state.Force(StatusInit)
+}
+
+// Lifecycle returns the bound lifecycle manager.
+func (s *DefaultSession) Lifecycle() *SessionLifecycle {
+	return s.lifecyclePtr()
 }
 
 // HandleRelogin hands a new connection to the lifecycle manager.
 func (s *DefaultSession) HandleRelogin(conn net.Conn) error {
-	if s.lifecycle == nil {
+	lc := s.lifecyclePtr()
+	if lc == nil {
 		return errors.New("session has no lifecycle")
 	}
-	return s.lifecycle.Relogin(s, conn)
+	return lc.Relogin(s, conn)
 }

@@ -55,33 +55,21 @@ func (r *Registry) RegisterForward(msgId uint32, h ForwardProtoHandler) {
 	r.forwardHandlers[msgId] = h
 }
 
-// ReplaceCS replaces (or registers) a client->server handler. Used by plugins.
-func (r *Registry) ReplaceCS(msgId uint32, h CSProtoHandler) {
-	r.RegisterCS(msgId, h)
-}
-
-// ReplaceSS replaces (or registers) a server->server handler. Used by plugins.
-func (r *Registry) ReplaceSS(msgId uint32, h SSProtoHandler) {
-	r.RegisterSS(msgId, h)
-}
-
-// ReplaceForward replaces (or registers) a forward handler. Used by plugins.
-func (r *Registry) ReplaceForward(msgId uint32, h ForwardProtoHandler) {
-	r.RegisterForward(msgId, h)
-}
-
 // Dispatch invokes the highest-priority handler for base.MsgId: Forward > CS > SS.
 func (r *Registry) Dispatch(agent interfaces.Session, base *protocol.Base) error {
 	r.mu.RLock()
-	defer r.mu.RUnlock()
 	if h, ok := r.forwardHandlers[base.MsgId]; ok {
+		r.mu.RUnlock()
 		return h(agent, base)
 	}
 	if h, ok := r.csHandlers[base.MsgId]; ok {
+		r.mu.RUnlock()
 		return h(agent, base)
 	}
 	if h, ok := r.ssHandlers[base.MsgId]; ok {
+		r.mu.RUnlock()
 		return h(agent, base)
 	}
+	r.mu.RUnlock()
 	return fmt.Errorf("no handler for msg %d", base.MsgId)
 }

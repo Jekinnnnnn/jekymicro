@@ -30,6 +30,8 @@ func Load(path string, reg *registry.Registry) error {
 }
 
 // pluginRegistrar adapts the pluginapi.Registrar contract to the host Registry.
+// A small pluginAgent wrapper bridges interfaces.Session to pluginapi.Agent so
+// that the plugin API can keep its context-free Send signature.
 type pluginRegistrar struct {
 	registry *registry.Registry
 }
@@ -37,26 +39,15 @@ type pluginRegistrar struct {
 var _ pluginapi.Registrar = (*pluginRegistrar)(nil)
 
 func (p *pluginRegistrar) ReplaceCS(msgId uint32, h pluginapi.CSProtoHandler) {
-	p.registry.ReplaceCS(msgId, adaptCS(h))
+	p.registry.RegisterCS(msgId, adaptCS(h))
 }
 
 func (p *pluginRegistrar) ReplaceSS(msgId uint32, h pluginapi.SSProtoHandler) {
-	p.registry.ReplaceSS(msgId, adaptSS(h))
+	p.registry.RegisterSS(msgId, adaptSS(h))
 }
 
 func (p *pluginRegistrar) ReplaceForward(msgId uint32, h pluginapi.ForwardProtoHandler) {
-	p.registry.ReplaceForward(msgId, adaptForward(h))
-}
-
-// pluginAgent adapts interfaces.Session to pluginapi.Agent.
-type pluginAgent struct {
-	agent interfaces.Session
-}
-
-func (p *pluginAgent) UID() uint64      { return p.agent.UID() }
-func (p *pluginAgent) UserID() string   { return p.agent.UserID() }
-func (p *pluginAgent) Send(base *protocol.Base) error {
-	return p.agent.Send(context.Background(), base)
+	p.registry.RegisterForward(msgId, adaptForward(h))
 }
 
 func adaptCS(h pluginapi.CSProtoHandler) registry.CSProtoHandler {
@@ -75,4 +66,16 @@ func adaptForward(h pluginapi.ForwardProtoHandler) registry.ForwardProtoHandler 
 	return func(agent interfaces.Session, base *protocol.Base) error {
 		return h(&pluginAgent{agent: agent}, base)
 	}
+}
+
+// pluginAgent adapts interfaces.Session to pluginapi.Agent. The plugin API
+// keeps a context-free Send signature for backward compatibility.
+type pluginAgent struct {
+	agent interfaces.Session
+}
+
+func (p *pluginAgent) UID() uint64  { return p.agent.UID() }
+func (p *pluginAgent) UserID() string { return p.agent.UserID() }
+func (p *pluginAgent) Send(base *protocol.Base) error {
+	return p.agent.Send(context.Background(), base)
 }

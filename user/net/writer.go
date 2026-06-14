@@ -3,7 +3,6 @@ package net
 import (
 	"context"
 	"errors"
-	"hash/fnv"
 	"net"
 	"runtime"
 	"sync"
@@ -11,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jekymicro/jekymicro/protocol"
+	"github.com/jekymicro/jekymicro/user/internal/hashutil"
 	"go.uber.org/zap"
 )
 
@@ -56,10 +56,11 @@ type writeTask struct {
 // subset of agents. Agents are hashed to a fixed worker so that all messages
 // for the same user are written to the connection in order.
 type WriteWorker struct {
-	cfg    Config
-	ch     chan writeTask
-	closed atomic.Bool
-	wg     sync.WaitGroup
+	cfg       Config
+	ch        chan writeTask
+	closed    atomic.Bool
+	closeOnce sync.Once
+	wg        sync.WaitGroup
 }
 
 // WriteWorkerList holds all write workers.
@@ -104,7 +105,7 @@ func InitAllWriteWorker() *WriteWorkerList {
 func (w *WriteWorkerList) StopAll() {
 	for _, worker := range w.workers {
 		worker.closed.Store(true)
-		close(worker.ch)
+		worker.closeOnce.Do(func() { close(worker.ch) })
 	}
 	for _, worker := range w.workers {
 		worker.wg.Wait()
@@ -114,9 +115,7 @@ func (w *WriteWorkerList) StopAll() {
 // GetWorker selects a WriteWorker for the given userID using FNV-1a hashing.
 // The same userID always maps to the same worker, guaranteeing ordered writes.
 func (w *WriteWorkerList) GetWorker(userID string) *WriteWorker {
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(userID))
-	idx := h.Sum64() % uint64(len(w.workers))
+	idx := hashutil.Sum64(userID) % uint64(len(w.workers))
 	return w.workers[idx]
 }
 

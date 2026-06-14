@@ -2,49 +2,18 @@ package net
 
 import (
 	"context"
-	"net"
 	"runtime"
-	"sync"
 	"testing"
-	"time"
 
 	"github.com/jekymicro/jekymicro/protocol"
+	"github.com/jekymicro/jekymicro/user/internal/testutil"
 )
-
-// mockConn implements net.Conn for testing.
-type mockConn struct {
-	mu       sync.Mutex
-	writeBuf []byte
-	closed   bool
-}
-
-func (m *mockConn) Read(b []byte) (int, error)  { return 0, nil }
-func (m *mockConn) Write(b []byte) (int, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.writeBuf = append(m.writeBuf, b...)
-	return len(b), nil
-}
-func (m *mockConn) Close() error                { m.mu.Lock(); m.closed = true; m.mu.Unlock(); return nil }
-func (m *mockConn) LocalAddr() net.Addr         { return nil }
-func (m *mockConn) RemoteAddr() net.Addr        { return nil }
-func (m *mockConn) SetDeadline(t time.Time) error      { return nil }
-func (m *mockConn) SetReadDeadline(t time.Time) error  { return nil }
-func (m *mockConn) SetWriteDeadline(t time.Time) error { return nil }
-
-func (m *mockConn) writtenData() []byte {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	buf := make([]byte, len(m.writeBuf))
-	copy(buf, m.writeBuf)
-	return buf
-}
 
 func TestWriteWorker_BasicSend(t *testing.T) {
 	list := InitAllWriteWorker()
 	defer list.StopAll()
 
-	conn := &mockConn{}
+	conn := testutil.NewMockConn()
 	base := &protocol.Base{MsgId: 1001, Seq: 1, Buffer: []byte("hello")}
 
 	w := list.GetWorker("user-1")
@@ -52,7 +21,7 @@ func TestWriteWorker_BasicSend(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	written := conn.writtenData()
+	written := conn.Written()
 	if len(written) == 0 {
 		t.Fatal("expected data to be written to conn")
 	}
@@ -87,7 +56,7 @@ func TestWriteWorker_StopAll(t *testing.T) {
 	list.StopAll()
 
 	// After StopAll, Send should return an error and not panic.
-	conn := &mockConn{}
+	conn := testutil.NewMockConn()
 	w := list.GetWorker("user-1")
 	if err := w.Send(context.Background(), conn, &protocol.Base{MsgId: 1}); err == nil {
 		t.Fatal("expected error after StopAll")
@@ -98,7 +67,7 @@ func TestWriteWorker_MultipleMessagesOrdered(t *testing.T) {
 	list := InitAllWriteWorker()
 	defer list.StopAll()
 
-	conn := &mockConn{}
+	conn := testutil.NewMockConn()
 	w := list.GetWorker("ordered-user")
 
 	const n = 10
@@ -111,7 +80,7 @@ func TestWriteWorker_MultipleMessagesOrdered(t *testing.T) {
 	// Wait until all messages have been written.
 	var written []byte
 	for i := 0; i < 1000; i++ {
-		written = conn.writtenData()
+		written = conn.Written()
 		packets, remaining, err := protocol.SplitPackets(written)
 		if err == nil && len(remaining) == 0 && len(packets) == n {
 			written = written[:len(written)-len(remaining)]

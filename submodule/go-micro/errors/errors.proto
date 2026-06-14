@@ -1,0 +1,25 @@
+syntax = "proto3";
+
+option go_package="go-micro/errors;";
+package errors;
+
+import "google/protobuf/descriptor.proto";
+
+message Error {
+  string id = 1;
+  int32 code = 2;
+  string detail = 3;
+  string status = 4;
+};
+
+message MultiError {
+  repeated Error errors = 1;
+}
+
+extend google.protobuf.EnumOptions {
+  int32 default_code = 1108;
+}
+
+extend google.protobuf.EnumValueOptions {
+  int32 code = 1109;
+}

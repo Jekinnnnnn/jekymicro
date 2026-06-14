@@ -1,55 +1,14 @@
 package agentutil
 
 import (
-	"context"
-	"net"
 	"testing"
-	"time"
 
-	"github.com/asim/go-micro/v3/client"
-	"github.com/jekymicro/jekymicro/protocol"
-	"github.com/jekymicro/jekymicro/user/interfaces"
+	"github.com/jekymicro/jekymicro/user/internal/testutil"
 	"github.com/jekymicro/jekymicro/user/session"
 )
 
-// fakeConn is a minimal net.Conn for testing.
-type fakeConn struct{}
-
-func (fakeConn) Read(b []byte) (int, error)                  { return 0, nil }
-func (fakeConn) Write(b []byte) (int, error)                 { return len(b), nil }
-func (fakeConn) Close() error                                { return nil }
-func (fakeConn) LocalAddr() net.Addr                         { return nil }
-func (fakeConn) RemoteAddr() net.Addr                        { return nil }
-func (fakeConn) SetDeadline(t time.Time) error               { return nil }
-func (fakeConn) SetReadDeadline(t time.Time) error           { return nil }
-func (fakeConn) SetWriteDeadline(t time.Time) error          { return nil }
-
-// fakeSession is a non-DefaultSession implementation of interfaces.Session.
-type fakeSession struct {
-	data map[string]interface{}
-}
-
-var _ interfaces.Session = (*fakeSession)(nil)
-
-func newFakeSession() *fakeSession {
-	return &fakeSession{data: make(map[string]interface{})}
-}
-
-func (a *fakeSession) UID() uint64                                  { return 0 }
-func (a *fakeSession) UserID() string                               { return "" }
-func (a *fakeSession) Conn() net.Conn                               { return fakeConn{} }
-func (a *fakeSession) Send(ctx context.Context, base *protocol.Base) error { return nil }
-func (a *fakeSession) CallDB(ctx context.Context, queryType uint32, args []byte, opts ...client.CallOption) ([]byte, error) {
-	return nil, nil
-}
-func (a *fakeSession) GetData(key string) interface{} { return a.data[key] }
-func (a *fakeSession) SetData(key string, val interface{}) {
-	a.data[key] = val
-}
-func (a *fakeSession) Close() error { return nil }
-
 func TestAsDefaultSession_WithDefaultSession(t *testing.T) {
-	ds := session.New(fakeConn{}, nil, "")
+	ds := session.New(testutil.NewMockConn())
 	got, ok := AsDefaultSession(ds)
 	if !ok {
 		t.Fatal("expected *DefaultSession to be recognized")
@@ -60,14 +19,14 @@ func TestAsDefaultSession_WithDefaultSession(t *testing.T) {
 }
 
 func TestAsDefaultSession_WithFakeSession(t *testing.T) {
-	_, ok := AsDefaultSession(newFakeSession())
+	_, ok := AsDefaultSession(testutil.NewFakeSession())
 	if ok {
 		t.Fatal("expected fakeSession not to be *DefaultSession")
 	}
 }
 
 func TestTypedStringHelpers(t *testing.T) {
-	a := newFakeSession()
+	a := testutil.NewFakeSession()
 	if GetString(a, "k") != "" {
 		t.Fatal("expected empty string for missing key")
 	}
@@ -78,7 +37,7 @@ func TestTypedStringHelpers(t *testing.T) {
 }
 
 func TestTypedIntHelpers(t *testing.T) {
-	a := newFakeSession()
+	a := testutil.NewFakeSession()
 	if GetInt(a, "k") != 0 {
 		t.Fatal("expected 0 for missing key")
 	}
@@ -89,7 +48,7 @@ func TestTypedIntHelpers(t *testing.T) {
 }
 
 func TestTypedBytesHelpers(t *testing.T) {
-	a := newFakeSession()
+	a := testutil.NewFakeSession()
 	if GetBytes(a, "k") != nil {
 		t.Fatal("expected nil for missing key")
 	}
@@ -100,7 +59,7 @@ func TestTypedBytesHelpers(t *testing.T) {
 }
 
 func TestTypedBoolHelpers(t *testing.T) {
-	a := newFakeSession()
+	a := testutil.NewFakeSession()
 	if GetBool(a, "k") {
 		t.Fatal("expected false for missing key")
 	}

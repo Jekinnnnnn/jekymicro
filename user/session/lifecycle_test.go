@@ -9,12 +9,19 @@ import (
 
 	"github.com/jekymicro/jekymicro/protocol"
 	"github.com/jekymicro/jekymicro/user/internal/testutil"
+	usernet "github.com/jekymicro/jekymicro/user/net"
 	"go.uber.org/zap"
 )
 
+func newTestSession(conn net.Conn) *DefaultSession {
+	s := New(conn)
+	s.BindWorker(usernet.NewWriteWorkerList(usernet.DefaultConfig()).GetWorker(""))
+	return s
+}
+
 func TestSessionLifecycle_StartStop(t *testing.T) {
 	conn := testutil.NewMockConn()
-	s := New(conn, nil, "")
+	s := newTestSession(conn)
 	lc := &SessionLifecycle{Logger: zap.NewNop()}
 	s.SetLifecycle(lc)
 
@@ -28,7 +35,7 @@ func TestSessionLifecycle_StartStop(t *testing.T) {
 	if _, ok := s.State().Transition(StatusInit, StatusListening); !ok {
 		t.Fatal("expected transition to Listening")
 	}
-	if err := lc.Stop(s, false); err != nil {
+	if err := lc.Stop(s); err != nil {
 		t.Fatal(err)
 	}
 	if s.state.Status() != StatusClosing {
@@ -38,17 +45,17 @@ func TestSessionLifecycle_StartStop(t *testing.T) {
 
 func TestSessionLifecycle_StopIdempotent(t *testing.T) {
 	conn := testutil.NewMockConn()
-	s := New(conn, nil, "")
+	s := newTestSession(conn)
 	lc := &SessionLifecycle{Logger: zap.NewNop()}
 	s.SetLifecycle(lc)
 	_ = lc.Start(context.Background(), s)
-	_ = lc.Stop(s, false)
-	_ = lc.Stop(s, false) // should not panic or error
+	_ = lc.Stop(s)
+	_ = lc.Stop(s) // should not panic or error
 }
 
 func TestSessionLifecycle_ConcurrentStop(t *testing.T) {
 	conn := testutil.NewMockConn()
-	s := New(conn, nil, "")
+	s := newTestSession(conn)
 	lc := &SessionLifecycle{Logger: zap.NewNop()}
 	s.SetLifecycle(lc)
 	_ = lc.Start(context.Background(), s)
@@ -58,7 +65,7 @@ func TestSessionLifecycle_ConcurrentStop(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_ = lc.Stop(s, false)
+			_ = lc.Stop(s)
 		}()
 	}
 	wg.Wait()
@@ -66,7 +73,7 @@ func TestSessionLifecycle_ConcurrentStop(t *testing.T) {
 
 func TestSessionLifecycle_Relogin(t *testing.T) {
 	oldConn := testutil.NewMockConn()
-	s := New(oldConn, nil, "")
+	s := newTestSession(oldConn)
 	lc := &SessionLifecycle{Logger: zap.NewNop()}
 	s.SetLifecycle(lc)
 	_ = lc.Start(context.Background(), s)
@@ -88,12 +95,12 @@ func TestSessionLifecycle_Relogin(t *testing.T) {
 	if s.Conn() != newConn {
 		t.Fatal("expected conn to be swapped")
 	}
-	_ = lc.Stop(s, false)
+	_ = lc.Stop(s)
 }
 
 func TestSessionLifecycle_ReadAndDispatch(t *testing.T) {
 	conn := testutil.NewMockConn()
-	s := New(conn, nil, "")
+	s := newTestSession(conn)
 	lc := &SessionLifecycle{Logger: zap.NewNop()}
 	s.SetLifecycle(lc)
 
@@ -112,7 +119,7 @@ func TestSessionLifecycle_ReadAndDispatch(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	_ = lc.Stop(s, false)
+	_ = lc.Stop(s)
 
 	if len(written) == 0 {
 		t.Fatal("expected message to be echoed")
@@ -128,7 +135,7 @@ func TestSessionLifecycle_ReadAndDispatch(t *testing.T) {
 
 func TestDefaultSession_Send(t *testing.T) {
 	conn := testutil.NewMockConn()
-	s := New(conn, nil, "")
+	s := newTestSession(conn)
 	base := &protocol.Base{MsgId: 1, Seq: 1}
 	if err := s.Send(context.Background(), base); err != nil {
 		t.Fatal(err)
@@ -144,10 +151,37 @@ func TestDefaultSession_Send(t *testing.T) {
 }
 
 func TestDefaultSession_Data(t *testing.T) {
-	s := New(fakeNetConn{}, nil, "")
+	s := New(fakeNetConn{})
 	s.SetData("key", "val")
 	if s.GetData("key") != "val" {
 		t.Fatal("data mismatch")
+	}
+}
+
+func TestDefaultSession_Reset(t *testing.T) {
+	oldConn := testutil.NewMockConn()
+	s := New(oldConn)
+	s.SetUID(1)
+	s.SetUserID("u1")
+	s.SetData("k", "v")
+
+	newConn := testutil.NewMockConn()
+	s.Reset(newConn, 2, "u2")
+
+	if s.UID() != 2 {
+		t.Fatalf("expected uid 2, got %d", s.UID())
+	}
+	if s.UserID() != "u2" {
+		t.Fatalf("expected userID u2, got %s", s.UserID())
+	}
+	if s.Conn() != newConn {
+		t.Fatal("expected conn to be swapped")
+	}
+	if s.GetData("k") != nil {
+		t.Fatal("expected data cleared")
+	}
+	if s.state.Status() != StatusInit {
+		t.Fatalf("expected status Init, got %v", s.state.Status())
 	}
 }
 

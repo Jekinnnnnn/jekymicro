@@ -2,11 +2,10 @@ package user
 
 import (
 	"context"
-	"errors"
 	"net"
-	"sync"
 
 	"github.com/jekymicro/jekymicro/protocol"
+	"github.com/jekymicro/jekymicro/user/internal/db"
 	"github.com/jekymicro/jekymicro/user/interfaces"
 	"github.com/jekymicro/jekymicro/user/manager"
 	usernet "github.com/jekymicro/jekymicro/user/net"
@@ -15,11 +14,11 @@ import (
 	"go.uber.org/zap"
 )
 
-// Module is an extension that attaches/detaches per-session data.
+// Module is an extension that registers protocol handlers and lifecycle hooks
+// onto a Service.
 type Module interface {
 	Name() string
-	OnAttach(agent interfaces.Session) error
-	OnDetach(agent interfaces.Session) error
+	Register(svc *Service)
 }
 
 // Agent is an alias kept for backward compatibility.
@@ -27,24 +26,19 @@ type Agent = interfaces.Session
 
 // Service is the top-level user-tier orchestrator.
 type Service struct {
-	mu            sync.RWMutex
-	ctx           context.Context
-	cancel        context.CancelFunc
-	logger        *zap.Logger
-	registry      *registry.Registry
-	lifecycle     *registry.LifecycleRegistry
-	manager       *manager.Manager
-	writerPool    *usernet.WriteWorkerList
-	dbClient      interfaces.DBClient
-	dbService     string
+	ctx        context.Context
+	cancel     context.CancelFunc
+	logger     *zap.Logger
+	registry   *registry.Registry
+	lifecycle  *registry.LifecycleRegistry
+	manager    *manager.Manager
+	writerPool *usernet.WriteWorkerList
 	loginTracker  interfaces.LoginTracker
 	authSender    interfaces.AuthSender
-	kickoutSender interfaces.KickoutSender
 	agentLoader   interfaces.AgentLoader
-	agentSaver    interfaces.AgentSaver
 	cyclic        interfaces.CyclicTrigger
-	modules       []Module
-	conns         map[net.Conn]*session.DefaultSession
+	clientChSize  int
+	serviceChSize int
 }
 
 // Option configures a Service.
@@ -52,22 +46,20 @@ type Option func(*Service)
 
 func WithLogger(l *zap.Logger) Option { return func(s *Service) { s.logger = l } }
 func WithDBClient(c interfaces.DBClient, name string) Option {
-	return func(s *Service) { s.dbClient = c; s.dbService = name }
+	return func(s *Service) { db.Set(c, name) }
 }
 func WithLoginTracker(t interfaces.LoginTracker) Option { return func(s *Service) { s.loginTracker = t } }
 func WithAuthSender(fn interfaces.AuthSender) Option     { return func(s *Service) { s.authSender = fn } }
-func WithKickoutSender(fn interfaces.KickoutSender) Option {
-	return func(s *Service) { s.kickoutSender = fn }
-}
 func WithAgentLoader(fn interfaces.AgentLoader) Option { return func(s *Service) { s.agentLoader = fn } }
-func WithAgentSaver(fn interfaces.AgentSaver) Option   { return func(s *Service) { s.agentSaver = fn } }
 func WithCyclicTrigger(fn interfaces.CyclicTrigger) Option {
 	return func(s *Service) { s.cyclic = fn }
 }
-func WithRegistry(r *registry.Registry) Option              { return func(s *Service) { s.registry = r } }
-func WithLifecycle(l *registry.LifecycleRegistry) Option    { return func(s *Service) { s.lifecycle = l } }
-func WithManager(m *manager.Manager) Option                 { return func(s *Service) { s.manager = m } }
-func WithWriterPool(w *usernet.WriteWorkerList) Option      { return func(s *Service) { s.writerPool = w } }
+func WithClientChSize(size int) Option  { return func(s *Service) { s.clientChSize = size } }
+func WithServiceChSize(size int) Option { return func(s *Service) { s.serviceChSize = size } }
+func WithRegistry(r *registry.Registry) Option           { return func(s *Service) { s.registry = r } }
+func WithLifecycle(l *registry.LifecycleRegistry) Option { return func(s *Service) { s.lifecycle = l } }
+func WithManager(m *manager.Manager) Option              { return func(s *Service) { s.manager = m } }
+func WithWriterPool(w *usernet.WriteWorkerList) Option   { return func(s *Service) { s.writerPool = w } }
 
 // New creates a Service with the supplied options.
 func New(opts ...Option) *Service {
@@ -78,16 +70,30 @@ func New(opts ...Option) *Service {
 		logger:    zap.NewNop(),
 		registry:  registry.New(),
 		lifecycle: registry.NewLifecycle(),
-		conns:     make(map[net.Conn]*session.DefaultSession),
 	}
 	for _, opt := range opts {
 		opt(s)
 	}
-	if s.manager == nil {
-		s.manager = manager.New(manager.DefaultConfig())
-	}
 	if s.writerPool == nil {
 		s.writerPool = usernet.InitAllWriteWorker()
+	}
+	if s.manager == nil {
+		s.manager = manager.New(manager.Config{
+			ShardCount:    manager.DefaultConfig().ShardCount,
+			SleepPoolMax:  manager.DefaultConfig().SleepPoolMax,
+			SleepPoolTTL:  manager.DefaultConfig().SleepPoolTTL,
+			MsgChSize:     manager.DefaultConfig().MsgChSize,
+			Hasher:        manager.DefaultConfig().Hasher,
+			WriterPool:    s.writerPool,
+			Logger:        s.logger,
+			ClientChSize:  s.clientChSize,
+			ServiceChSize: s.serviceChSize,
+			Cyclic: func(ctx context.Context, sess *session.DefaultSession) {
+				if s.cyclic != nil {
+					s.cyclic(ctx, sess)
+				}
+			},
+		})
 	}
 	return s
 }
@@ -101,92 +107,87 @@ func (s *Service) Lifecycle() *registry.LifecycleRegistry { return s.lifecycle }
 // Manager returns the agent manager.
 func (s *Service) Manager() *manager.Manager { return s.manager }
 
-// RegisterModule registers a module. Modules are attached to new sessions.
+// RegisterModule registers a module. The module immediately registers its
+// handlers and hooks on the supplied Service.
 func (s *Service) RegisterModule(m Module) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.modules = append(s.modules, m)
+	m.Register(s)
 }
 
 // OnConnect is called by the transport layer when a raw connection is accepted.
-func (s *Service) OnConnect(conn net.Conn) {
-	sess := session.New(conn, s.dbClient, s.dbService)
-	sess.BindWorker(s.writerPool.GetWorker(""))
-	sess.SetLifecycle(s.newSessionLifecycle())
-
-	s.mu.Lock()
-	s.conns[conn] = sess
-	s.mu.Unlock()
-
-	for _, m := range s.modules {
-		if err := m.OnAttach(sess); err != nil {
-			s.logger.Error("module attach failed", zap.String("module", m.Name()), zap.Error(err))
-		}
-	}
+// It delegates session creation and lifecycle startup to the Manager.
+func (s *Service) OnConnect(conn net.Conn) error {
+	_, err := s.manager.OnConnect(s.ctx, conn)
+	return err
 }
 
-// TakeoverConn starts the lifecycle for a connection previously passed to OnConnect.
-func (s *Service) TakeoverConn(conn net.Conn) {
-	s.mu.RLock()
-	sess, ok := s.conns[conn]
-	s.mu.RUnlock()
-	if !ok {
+// TakeoverConn implements transport.TakeoverHandler. It blocks until the
+// session lifecycle ends, keeping the transport goroutine alive while the
+// Service owns the connection read loop.
+func (s *Service) TakeoverConn(conn net.Conn) bool {
+	sess, err := s.manager.LookupByConn(s.ctx, conn)
+	if err != nil || sess == nil {
 		s.logger.Warn("takeover: connection not found", zap.Any("conn", conn))
-		return
+		return false
 	}
-	lc := s.newSessionLifecycle()
-	sess.SetLifecycle(lc)
-	if err := lc.Start(s.ctx, sess); err != nil {
-		s.logger.Error("start session failed", zap.Error(err))
+	ds, ok := sess.(*session.DefaultSession)
+	if !ok {
+		s.logger.Warn("takeover: unexpected session type", zap.Any("conn", conn))
+		return false
 	}
+	if lc := ds.Lifecycle(); lc != nil {
+		lc.Wait()
+	}
+	return true
 }
 
 // OnDisconnect is called by the transport layer when a connection closes.
-func (s *Service) OnDisconnect(conn net.Conn) {
-	s.mu.Lock()
-	sess, ok := s.conns[conn]
-	delete(s.conns, conn)
-	s.mu.Unlock()
-	if ok {
-		_ = sess.Close()
-		for _, m := range s.modules {
-			if err := m.OnDetach(sess); err != nil {
-				s.logger.Error("module detach failed", zap.String("module", m.Name()), zap.Error(err))
-			}
+func (s *Service) OnDisconnect(conn net.Conn) error {
+	sess, err := s.manager.UnregisterConn(s.ctx, conn)
+	if err != nil || sess == nil {
+		return nil
+	}
+	// If this disconnect is for an old conn after relogin, do not kill the session.
+	if sess.Conn() != conn {
+		return nil
+	}
+	_ = sess.Close()
+	if userID := sess.UserID(); userID != "" {
+		// Only unregister from the userID shard if this session is still the one
+		// registered there. A newer login may have kicked it out already.
+		if current, _ := s.manager.GetAgent(s.ctx, userID); current == sess {
+			_ = s.manager.UnregisterAgent(context.Background(), userID)
 		}
 	}
+	return nil
 }
 
 // OnPacket dispatches a raw packet to the session's handler registry.
-func (s *Service) OnPacket(conn net.Conn, data []byte) {
-	s.mu.RLock()
-	sess, ok := s.conns[conn]
-	s.mu.RUnlock()
-	if !ok {
+// It is not used when the Service takes over the connection read loop, but is
+// kept to satisfy transport.PacketHandler.
+func (s *Service) OnPacket(conn net.Conn, data []byte) error {
+	sess, err := s.manager.LookupByConn(s.ctx, conn)
+	if err != nil || sess == nil {
 		s.logger.Warn("packet: connection not found", zap.Any("conn", conn))
-		return
+		return nil
 	}
 	base, err := protocol.Unmarshal(data)
 	if err != nil {
 		s.logger.Error("packet: unmarshal failed", zap.Error(err))
-		return
+		return err
 	}
 	if err := s.registry.Dispatch(sess, base); err != nil {
 		s.logger.Error("packet: dispatch failed", zap.Uint32("msgId", base.MsgId), zap.Error(err))
+		return err
 	}
+	return nil
 }
 
 // RegisterAgent promotes a connection to a fully registered real agent.
 func (s *Service) RegisterAgent(conn net.Conn, userID string, uid uint64) error {
-	s.mu.Lock()
-	sess, ok := s.conns[conn]
-	s.mu.Unlock()
-	if !ok {
-		return errors.New("session not found for conn")
+	sess, err := s.manager.RegisterAgent(s.ctx, conn, userID, uid)
+	if err != nil {
+		return err
 	}
-	sess.SetUID(uid)
-	sess.SetUserID(userID)
-	sess.BindWorker(s.writerPool.GetWorker(userID))
 
 	if s.agentLoader != nil {
 		if _, err := s.agentLoader(s.ctx, sess, interfaces.InitArgs{UID: uid, UserID: userID, Conn: conn, Agent: sess}); err != nil {
@@ -194,21 +195,11 @@ func (s *Service) RegisterAgent(conn net.Conn, userID string, uid uint64) error 
 		}
 	}
 
-	registered, err := s.manager.RegisterAgent(s.ctx, interfaces.InitArgs{UID: uid, UserID: userID, Conn: conn, Agent: sess})
-	if err != nil {
-		return err
-	}
-	// registered is the same session in our simplified design.
-	_ = registered
-
 	if err := s.lifecycle.InvokeBeforeStartRealAgent(sess); err != nil {
 		_ = sess.Close()
 		return err
 	}
-	if _, ok := sess.State().Transition(session.StatusInit, session.StatusListening); !ok {
-		_ = sess.Close()
-		return errors.New("session transitioned unexpectedly")
-	}
+
 	if s.loginTracker != nil {
 		s.loginTracker.FinishLogin(sess)
 	}
@@ -224,15 +215,4 @@ func (s *Service) Stop() error {
 	_ = s.manager.StopAll(s.ctx)
 	s.writerPool.StopAll()
 	return nil
-}
-
-func (s *Service) newSessionLifecycle() *session.SessionLifecycle {
-	return &session.SessionLifecycle{
-		Logger: s.logger,
-		Cyclic: func(ctx context.Context, sess *session.DefaultSession) {
-			if s.cyclic != nil {
-				s.cyclic(ctx, sess)
-			}
-		},
-	}
 }

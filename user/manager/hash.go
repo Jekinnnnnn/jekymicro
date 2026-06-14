@@ -1,6 +1,6 @@
 package manager
 
-import "hash/fnv"
+import "github.com/jekymicro/jekymicro/user/internal/hashutil"
 
 // Hasher maps a string to a uint64 hash.
 type Hasher interface {
@@ -10,10 +10,8 @@ type Hasher interface {
 type fnv64a struct{}
 
 func (fnv64a) Sum64(data string) uint64 {
-	h := fnv.New64a()
-	h.Write([]byte(data))
-	return h.Sum64()
+	return hashutil.Sum64(data)
 }
 
-// NewDefaultHasher returns an FNV-1a hasher.
+// NewDefaultHasher returns an FNV-1a hasher backed by a sync.Pool.
 func NewDefaultHasher() Hasher { return fnv64a{} }

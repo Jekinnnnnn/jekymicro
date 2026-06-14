@@ -2,11 +2,14 @@ package manager
 
 import (
 	"errors"
+	"fmt"
 	"net"
+	"os"
 	"sync"
 	"time"
 
 	"github.com/jekymicro/jekymicro/user/interfaces"
+	"github.com/jekymicro/jekymicro/user/session"
 )
 
 // reloginer is implemented by sessions that support connection takeover.
@@ -95,6 +98,7 @@ type shard struct {
 	sleepPool *SleepPool
 	msgCh     chan shardMsg
 	done      chan struct{}
+	closeOnce sync.Once
 }
 
 func newShard(cfg Config) *shard {
@@ -102,17 +106,29 @@ func newShard(cfg Config) *shard {
 		cfg:       cfg,
 		agents:    make(map[string]interfaces.Session),
 		sleepPool: NewSleepPool(cfg.SleepPoolMax, cfg.SleepPoolTTL),
-		msgCh:     make(chan shardMsg, 32),
+		msgCh:     make(chan shardMsg, cfg.MsgChSize),
 		done:      make(chan struct{}),
 	}
 }
 
 func (s *shard) run(wg *sync.WaitGroup) {
 	defer wg.Done()
+	defer func() {
+		if r := recover(); r != nil {
+			// Log and close the shard gracefully. The host logger is not available here,
+			// so we rely on the standard logger. A production version could pass a logger.
+			fmt.Fprintf(os.Stderr, "shard panic: %v\n", r)
+		}
+		s.closeOnce.Do(func() { close(s.msgCh) })
+		close(s.done)
+	}()
 	for msg := range s.msgCh {
 		s.handle(msg)
 	}
-	close(s.done)
+}
+
+func (s *shard) closeMsgCh() {
+	s.closeOnce.Do(func() { close(s.msgCh) })
 }
 
 func (s *shard) handle(msg shardMsg) {
@@ -138,11 +154,29 @@ func (s *shard) handleRegister(m msgRegister) {
 	if old, ok := s.agents[m.args.UserID]; ok {
 		s.kickoutLocked(old)
 	}
-	agent := m.args.Agent
-	if agent == nil {
-		m.resp <- registerResult{err: errNoAgent}
-		return
+
+	var agent interfaces.Session
+	if pooled := s.sleepPool.Get(); pooled != nil {
+		if ds, ok := pooled.(*session.DefaultSession); ok {
+			ds.Reset(m.args.Conn, m.args.UID, m.args.UserID)
+			agent = ds
+		} else {
+			_ = pooled.Close()
+		}
 	}
+
+	if agent == nil {
+		if m.args.Agent == nil {
+			m.resp <- registerResult{err: errNoAgent}
+			return
+		}
+		if ds, ok := m.args.Agent.(*session.DefaultSession); ok {
+			ds.SetUID(m.args.UID)
+			ds.SetUserID(m.args.UserID)
+		}
+		agent = m.args.Agent
+	}
+
 	s.agents[m.args.UserID] = agent
 	m.resp <- registerResult{agent: agent}
 }
@@ -150,6 +184,7 @@ func (s *shard) handleRegister(m msgRegister) {
 func (s *shard) handleUnregister(m msgUnregister) {
 	if agent, ok := s.agents[m.userID]; ok {
 		delete(s.agents, m.userID)
+		_ = agent.Close()
 		s.sleepPool.Put(agent)
 	}
 }

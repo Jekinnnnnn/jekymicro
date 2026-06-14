@@ -2,20 +2,30 @@ package manager
 
 import (
 	"context"
+	"errors"
 	"net"
 	"runtime"
 	"sync"
 	"time"
 
 	"github.com/jekymicro/jekymicro/user/interfaces"
+	usernet "github.com/jekymicro/jekymicro/user/net"
+	"github.com/jekymicro/jekymicro/user/session"
+	"go.uber.org/zap"
 )
 
 // Config configures the agent manager.
 type Config struct {
-	ShardCount   int
-	SleepPoolMax int
-	SleepPoolTTL time.Duration
-	Hasher       Hasher
+	ShardCount    int
+	SleepPoolMax  int
+	SleepPoolTTL  time.Duration
+	MsgChSize     int
+	Hasher        Hasher
+	WriterPool    *usernet.WriteWorkerList
+	Logger        *zap.Logger
+	ClientChSize  int
+	ServiceChSize int
+	Cyclic        func(ctx context.Context, s *session.DefaultSession)
 }
 
 // DefaultConfig returns a Config with sensible defaults.
@@ -24,15 +34,18 @@ func DefaultConfig() Config {
 		ShardCount:   runtime.NumCPU(),
 		SleepPoolMax: 1024,
 		SleepPoolTTL: 5 * time.Minute,
+		MsgChSize:    256,
 		Hasher:       NewDefaultHasher(),
 	}
 }
 
 // Manager shards online agents by userID. Each shard is serialized by a goroutine.
+// A separate connShard owns the net.Conn -> agent index.
 type Manager struct {
-	cfg    Config
-	shards []*shard
-	wg     sync.WaitGroup
+	cfg       Config
+	shards    []*shard
+	connShard *connShard
+	wg        sync.WaitGroup
 }
 
 // New creates and starts a Manager.
@@ -46,6 +59,9 @@ func New(cfg Config) *Manager {
 	if cfg.SleepPoolTTL <= 0 {
 		cfg.SleepPoolTTL = 5 * time.Minute
 	}
+	if cfg.MsgChSize <= 0 {
+		cfg.MsgChSize = 256
+	}
 	if cfg.Hasher == nil {
 		cfg.Hasher = NewDefaultHasher()
 	}
@@ -56,7 +72,51 @@ func New(cfg Config) *Manager {
 		m.wg.Add(1)
 		go s.run(&m.wg)
 	}
+	m.connShard = newConnShard(cfg.MsgChSize)
+	m.wg.Add(1)
+	go m.connShard.run(&m.wg)
 	return m
+}
+
+// OnConnect creates a pre-session for a raw connection, starts its lifecycle,
+// and registers the conn -> session mapping.
+func (m *Manager) OnConnect(ctx context.Context, conn net.Conn) (interfaces.Session, error) {
+	sess := session.New(conn)
+	if m.cfg.WriterPool != nil {
+		sess.BindWorker(m.cfg.WriterPool.GetWorker(""))
+	}
+
+	lc := m.newSessionLifecycle()
+	sess.SetLifecycle(lc)
+	if err := lc.Start(ctx, sess); err != nil {
+		return nil, err
+	}
+
+	if err := m.RegisterConn(ctx, conn, sess); err != nil {
+		_ = sess.Close()
+		return nil, err
+	}
+	return sess, nil
+}
+
+func (m *Manager) newSessionLifecycle() *session.SessionLifecycle {
+	return &session.SessionLifecycle{
+		Logger: m.cfg.Logger,
+		OnConnChange: func(sess *session.DefaultSession, oldConn, newConn net.Conn) {
+			if err := m.SwapConn(context.Background(), oldConn, newConn, sess); err != nil {
+				if m.cfg.Logger != nil {
+					m.cfg.Logger.Error("conn swap failed", zap.Error(err))
+				}
+			}
+		},
+		Cyclic: func(ctx context.Context, sess *session.DefaultSession) {
+			if m.cfg.Cyclic != nil {
+				m.cfg.Cyclic(ctx, sess)
+			}
+		},
+		ClientChSize:  m.cfg.ClientChSize,
+		ServiceChSize: m.cfg.ServiceChSize,
+	}
 }
 
 func (m *Manager) shardFor(userID string) *shard {
@@ -64,22 +124,63 @@ func (m *Manager) shardFor(userID string) *shard {
 	return m.shards[h%uint64(len(m.shards))]
 }
 
-// RegisterAgent registers an agent for userID. If an agent is already registered,
-// it is kicked out first.
-func (m *Manager) RegisterAgent(ctx context.Context, args interfaces.InitArgs) (interfaces.Session, error) {
+// RegisterAgent promotes the session bound to conn to a real agent for userID.
+// If a sleeping session is available in the shard's sleep pool, it is reused.
+func (m *Manager) RegisterAgent(ctx context.Context, conn net.Conn, userID string, uid uint64) (interfaces.Session, error) {
+	preSess, err := m.LookupByConn(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
+
 	resp := make(chan registerResult, 1)
-	s := m.shardFor(args.UserID)
+	s := m.shardFor(userID)
 	select {
-	case s.msgCh <- msgRegister{args: args, resp: resp}:
+	case s.msgCh <- msgRegister{args: interfaces.InitArgs{UID: uid, UserID: userID, Conn: conn, Agent: preSess}, resp: resp}:
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+
+	var agent interfaces.Session
 	select {
 	case res := <-resp:
-		return res.agent, res.err
+		agent = res.agent
+		err = res.err
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+	if err != nil {
+		return nil, err
+	}
+
+	ds, ok := agent.(*session.DefaultSession)
+	if !ok {
+		return nil, errors.New("unexpected session type")
+	}
+
+	if agent != preSess {
+		// Reused a sleeping session: start a fresh lifecycle and take over the conn mapping.
+		lc := m.newSessionLifecycle()
+		ds.SetLifecycle(lc)
+		if err := lc.Start(ctx, ds); err != nil {
+			return nil, err
+		}
+		if err := m.SwapConn(ctx, conn, conn, agent); err != nil {
+			_ = ds.Close()
+			return nil, err
+		}
+		_ = preSess.Close()
+	}
+
+	if m.cfg.WriterPool != nil {
+		ds.BindWorker(m.cfg.WriterPool.GetWorker(userID))
+	}
+
+	if _, ok := ds.State().Transition(session.StatusInit, session.StatusListening); !ok {
+		_ = ds.Close()
+		return nil, errors.New("session transitioned unexpectedly")
+	}
+
+	return agent, nil
 }
 
 // UnregisterAgent removes the agent for userID and moves it to the sleep pool.
@@ -143,6 +244,63 @@ func (m *Manager) GetAgent(ctx context.Context, userID string) (interfaces.Sessi
 	}
 }
 
+// RegisterConn binds a raw connection to a session.
+func (m *Manager) RegisterConn(ctx context.Context, conn net.Conn, agent interfaces.Session) error {
+	resp := make(chan error, 1)
+	if err := m.connShard.send(msgConnRegister{conn: conn, agent: agent, resp: resp}); err != nil {
+		return err
+	}
+	select {
+	case err := <-resp:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// UnregisterConn removes a connection from the index and returns the
+// previously bound session, if any.
+func (m *Manager) UnregisterConn(ctx context.Context, conn net.Conn) (interfaces.Session, error) {
+	resp := make(chan interfaces.Session, 1)
+	if err := m.connShard.send(msgConnUnregister{conn: conn, resp: resp}); err != nil {
+		return nil, err
+	}
+	select {
+	case agent := <-resp:
+		return agent, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// LookupByConn returns the session bound to conn, or nil.
+func (m *Manager) LookupByConn(ctx context.Context, conn net.Conn) (interfaces.Session, error) {
+	resp := make(chan interfaces.Session, 1)
+	if err := m.connShard.send(msgConnLookup{conn: conn, resp: resp}); err != nil {
+		return nil, err
+	}
+	select {
+	case agent := <-resp:
+		return agent, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// SwapConn atomically replaces oldConn with newConn for the given session.
+func (m *Manager) SwapConn(ctx context.Context, oldConn, newConn net.Conn, agent interfaces.Session) error {
+	resp := make(chan error, 1)
+	if err := m.connShard.send(msgConnSwap{oldConn: oldConn, newConn: newConn, agent: agent, resp: resp}); err != nil {
+		return err
+	}
+	select {
+	case err := <-resp:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // FetchOnlineUsers returns all registered userIDs.
 func (m *Manager) FetchOnlineUsers(ctx context.Context) ([]string, error) {
 	resps := make([]chan []string, len(m.shards))
@@ -170,12 +328,9 @@ func (m *Manager) FetchOnlineUsers(ctx context.Context) ([]string, error) {
 // StopAll stops all shard goroutines and drains sleep pools.
 func (m *Manager) StopAll(ctx context.Context) error {
 	for _, s := range m.shards {
-		select {
-		case <-s.done:
-		default:
-			close(s.msgCh)
-		}
+		s.closeMsgCh()
 	}
+	m.connShard.closeMsgCh()
 	done := make(chan struct{})
 	go func() {
 		m.wg.Wait()
