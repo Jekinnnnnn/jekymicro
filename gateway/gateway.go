@@ -1,10 +1,12 @@
 package gateway
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"time"
 
 	"github.com/asim/go-micro/v3/selector"
 	"github.com/jekymicro/jekymicro/app"
@@ -14,9 +16,9 @@ import (
 
 // Gateway routes client connections to User services.
 // It supports three modes:
-//   1. TCP proxy mode (full-duplex) via ServeListener.
-//   2. HTTP handler mode (request/response) via HTTPHandler.
-//   3. WebSocket mode via the optional WebSocket handler and ConnectionProcessor.
+//  1. TCP proxy mode (full-duplex) via ServeListener.
+//  2. HTTP handler mode (request/response) via HTTPHandler.
+//  3. WebSocket mode via the optional WebSocket handler and ConnectionProcessor.
 type Gateway struct {
 	userSvcName    string
 	selector       selector.Selector
@@ -66,7 +68,7 @@ func (g *Gateway) ServeListener(ln net.Listener) error {
 	for {
 		clientConn, err := ln.Accept()
 		if err != nil {
-			if isNetClosed(err) {
+			if errors.Is(err, net.ErrClosed) {
 				return nil
 			}
 			if opErr, ok := err.(*net.OpError); ok && opErr.Temporary() {
@@ -102,6 +104,12 @@ func (g *Gateway) handleConn(clientConn net.Conn) {
 // HTTPHandler returns an http.Handler for HTTP/health-check endpoints.
 // For test-phase HTTP-to-User proxy, use the /proxy path.
 func (g *Gateway) HTTPHandler() http.Handler {
+	return g.baseHTTPHandler()
+}
+
+// baseHTTPHandler builds the common HTTP mux shared by HTTPHandler and
+// HTTPHandlerWithWebSocket.
+func (g *Gateway) baseHTTPHandler() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("gateway-ok\n"))
@@ -114,14 +122,14 @@ func (g *Gateway) HTTPHandler() http.Handler {
 
 // HTTPHandlerWithWebSocket returns an HTTP handler that also registers the
 // WebSocket upgrade handler on wsPath.
+//
+// Note: the returned handler uses the standalone NewWebSocketHandler, which
+// does not know when a ConnectionProcessor has stopped. If you are feeding
+// connections into a ConnectionProcessor, use proc.NewWebSocketHandler instead
+// and compose the mux via baseHTTPHandler(), or use WithGateway which handles
+// this correctly.
 func (g *Gateway) HTTPHandlerWithWebSocket(wsPath string, connCh chan<- ClientConnection, upgrader *UpgraderOptions) http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte("gateway-ok\n"))
-	})
-	mux.HandleFunc("/proxy", func(w http.ResponseWriter, r *http.Request) {
-		g.handleHTTPProxy(w, r)
-	})
+	mux := g.baseHTTPHandler()
 	mux.Handle(wsPath, NewWebSocketHandler(upgrader, connCh))
 	return mux
 }
@@ -140,20 +148,29 @@ func (g *Gateway) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	defer userConn.Close()
 
+	// Forward the request body to the backend.
 	if _, err := io.Copy(userConn, r.Body); err != nil {
+		zap.L().Debug("gateway: http proxy forward failed", zap.String("addr", addr), zap.Error(err))
 		http.Error(w, fmt.Sprintf("forward failed: %v", err), http.StatusBadGateway)
 		return
 	}
+
+	// Signal EOF to the backend so it can begin generating a response.
 	if cw, ok := userConn.(interface{ CloseWrite() error }); ok {
-		_ = cw.CloseWrite()
+		if err := cw.CloseWrite(); err != nil {
+			zap.L().Debug("gateway: http proxy CloseWrite failed", zap.String("addr", addr), zap.Error(err))
+			return
+		}
 	}
 
-	resp, err := io.ReadAll(userConn)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("read response failed: %v", err), http.StatusBadGateway)
-		return
+	// Stream the response back to the client. Set a read deadline so a
+	// misbehaving backend cannot hold the handler open forever.
+	if err := userConn.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
+		zap.L().Debug("gateway: http proxy SetReadDeadline failed", zap.String("addr", addr), zap.Error(err))
 	}
-	w.Write(resp)
+	if _, err := io.Copy(w, userConn); err != nil {
+		zap.L().Debug("gateway: http proxy copy response failed", zap.String("addr", addr), zap.Error(err))
+	}
 }
 
 // pickUserAddr selects a User service address.
@@ -178,9 +195,10 @@ func (g *Gateway) pickUserAddr() (string, error) {
 	return node.Address, nil
 }
 
-// pickUserAddrForWebSocket selects a backend using the RTT selector when
-// available, otherwise falls back to the standard selector.
-func (g *Gateway) pickUserAddrForWebSocket(version string) (string, error) {
+// selectUserAddr chooses a backend address. When an RTT selector is configured
+// it is used (passing version for optional filtering); otherwise the standard
+// selector or direct address fallback is used.
+func (g *Gateway) selectUserAddr(version string) (string, error) {
 	if g.rttSelector != nil {
 		return g.rttSelector.Select(g.userSvcName, version)
 	}
@@ -191,7 +209,7 @@ func (g *Gateway) pickUserAddrForWebSocket(version string) (string, error) {
 func (g *Gateway) handleWSClient(cc ClientConnection) {
 	defer cc.Conn.Close()
 
-	addr, err := g.pickUserAddrForWebSocket(cc.Version)
+	addr, err := g.selectUserAddr(cc.Version)
 	if err != nil {
 		zap.L().Error("gateway: no user address available for websocket", zap.Error(err))
 		return
@@ -285,7 +303,9 @@ func WithGateway(opts *GatewayOptions) ([]app.Option, *Gateway, error) {
 			proc.Handler = gw.handleWSClient
 			gw.wsProcessor = proc
 
-			options = append(options, app.WithHTTPHandler(gw.HTTPHandlerWithWebSocket(wsPath, proc.Connection(), opts.UpgraderOpts)))
+			mux := gw.baseHTTPHandler()
+			mux.Handle(wsPath, proc.NewWebSocketHandler(opts.UpgraderOpts))
+			options = append(options, app.WithHTTPHandler(mux))
 			options = append(options, app.WithBeforeStop(func() error {
 				proc.Stop()
 				return nil
@@ -316,14 +336,4 @@ func WithGateway(opts *GatewayOptions) ([]app.Option, *Gateway, error) {
 	}
 
 	return options, gw, nil
-}
-
-func isNetClosed(err error) bool {
-	if err == nil {
-		return false
-	}
-	if opErr, ok := err.(*net.OpError); ok {
-		return !opErr.Temporary()
-	}
-	return false
 }

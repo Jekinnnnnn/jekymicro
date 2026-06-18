@@ -1,8 +1,10 @@
 package gateway
 
 import (
+	"net/http"
 	"runtime"
 	"sync"
+	"sync/atomic"
 
 	"github.com/panjf2000/ants/v2"
 	"go.uber.org/zap"
@@ -21,10 +23,14 @@ type ProcessorOptions struct {
 // ConnectionProcessor serially accepts ClientConnection values and dispatches
 // each one to a goroutine pool for proxy setup.
 type ConnectionProcessor struct {
-	connCh chan ClientConnection
-	pool   *ants.Pool
-	stopCh chan struct{}
-	wg     sync.WaitGroup
+	connCh   chan ClientConnection
+	pool     *ants.Pool
+	stopCh   chan struct{}
+	wg       sync.WaitGroup
+	inFlight sync.WaitGroup
+	stopped  atomic.Bool
+	mu       sync.Mutex
+	stopOnce sync.Once
 
 	// Handler is called by the pool for each accepted connection.
 	// If nil, the connection is closed immediately.
@@ -48,11 +54,11 @@ func StartConnectionProcessor(opts *ProcessorOptions) *ConnectionProcessor {
 		poolSize = runtime.NumCPU()
 	}
 
-	pool, err := ants.NewPool(poolSize, ants.WithPreAlloc(false))
+	pool, err := ants.NewPool(poolSize, ants.WithPreAlloc(false), ants.WithNonblocking(true))
 	if err != nil {
 		// Should only fail on invalid options; fall back to a smaller pool.
 		zap.L().Error("gateway: ants pool creation failed, retrying with defaults", zap.Error(err))
-		pool, _ = ants.NewPool(runtime.NumCPU())
+		pool, _ = ants.NewPool(runtime.NumCPU(), ants.WithNonblocking(true))
 	}
 
 	p := &ConnectionProcessor{
@@ -76,9 +82,16 @@ func (p *ConnectionProcessor) run() {
 			if !ok {
 				return
 			}
-			if err := p.pool.Submit(func() { p.handle(cc) }); err != nil {
+			p.inFlight.Add(1)
+			if err := p.pool.Submit(func() {
+				defer p.inFlight.Done()
+				p.handle(cc)
+			}); err != nil {
+				p.inFlight.Done()
 				zap.L().Error("gateway: processor pool submit failed", zap.Error(err))
-				_ = cc.Conn.Close()
+				if cc.Conn != nil {
+					_ = cc.Conn.Close()
+				}
 			}
 		}
 	}
@@ -90,15 +103,39 @@ func (p *ConnectionProcessor) handle(cc ClientConnection) {
 		p.Handler(cc)
 		return
 	}
-	_ = cc.Conn.Close()
+	if cc.Conn != nil {
+		_ = cc.Conn.Close()
+	}
 }
 
 // Connection returns the channel used to feed ClientConnection values into the processor.
 func (p *ConnectionProcessor) Connection() chan<- ClientConnection { return p.connCh }
 
+// NewWebSocketHandler returns an http.Handler that upgrades WebSocket
+// connections and feeds them into the processor. This should be preferred over
+// the standalone NewWebSocketHandler function because it respects the
+// processor's lifecycle and will reject new connections after Stop is called.
+func (p *ConnectionProcessor) NewWebSocketHandler(opts *UpgraderOptions) http.Handler {
+	return newWebSocketHandler(opts, p.connCh, p.stopCh, p.isStopped)
+}
+
+func (p *ConnectionProcessor) isStopped() bool {
+	return p.stopped.Load()
+}
+
 // Stop signals the processor to stop and waits for the listener goroutine to finish.
+// It waits for any in-flight handlers to complete before returning.
+// It is safe to call Stop multiple times.
 func (p *ConnectionProcessor) Stop() {
-	close(p.stopCh)
-	p.wg.Wait()
-	p.pool.Release()
+	p.stopOnce.Do(func() {
+		p.mu.Lock()
+		p.stopped.Store(true)
+		close(p.stopCh)
+		p.mu.Unlock()
+
+		p.wg.Wait()
+		p.inFlight.Wait()
+		close(p.connCh)
+		p.pool.Release()
+	})
 }

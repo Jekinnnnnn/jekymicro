@@ -35,7 +35,24 @@ func defaultCheckOrigin(r *http.Request) bool { return true }
 // connections and sends them to connCh.
 // The HTTP request is expected to provide "version" and "env" query
 // parameters; the client IP is taken from r.RemoteAddr.
+//
+// Note: this standalone handler cannot know when the consumer has stopped, so
+// connections submitted after the consumer is shut down may leak. Prefer
+// ConnectionProcessor.NewWebSocketHandler when lifecycle management matters.
 func NewWebSocketHandler(opts *UpgraderOptions, connCh chan<- ClientConnection) http.Handler {
+	return newWebSocketHandler(opts, connCh, nil, nil)
+}
+
+// newWebSocketHandler is the internal implementation shared by the public
+// NewWebSocketHandler and ConnectionProcessor.NewWebSocketHandler.
+// stoppedFn, if non-nil, is consulted before each send to avoid submitting
+// connections after shutdown.
+func newWebSocketHandler(
+	opts *UpgraderOptions,
+	connCh chan<- ClientConnection,
+	stopCh <-chan struct{},
+	stoppedFn func() bool,
+) http.Handler {
 	if opts == nil {
 		opts = &UpgraderOptions{}
 	}
@@ -79,13 +96,23 @@ func NewWebSocketHandler(opts *UpgraderOptions, connCh chan<- ClientConnection) 
 			Env:     r.URL.Query().Get("env"),
 			Version: r.URL.Query().Get("version"),
 		}
+
+		// Fast path: if a lifecycle-aware caller has already stopped, close the
+		// connection immediately without touching the channel.
+		if stoppedFn != nil && stoppedFn() {
+			_ = conn.Close()
+			return
+		}
+
 		select {
 		case connCh <- cc:
+		case <-stopCh:
+			_ = conn.Close()
 		default:
 			// Channel full: reject connection cleanly.
 			zap.L().Warn("gateway: websocket connection channel full, dropping client")
 			_ = conn.WriteControl(websocket.CloseInternalServerErr, nil, time.Now().Add(time.Second))
-			conn.Close()
+			_ = conn.Close()
 		}
 	})
 }

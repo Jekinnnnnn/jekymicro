@@ -89,4 +89,3 @@ func TestWebSocketProxy_Bidirectional(t *testing.T) {
 		t.Fatalf("expected echo 'hello', got %q", string(data))
 	}
 }
-

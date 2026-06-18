@@ -37,8 +37,8 @@ type RTTSelectorOptions struct {
 	// DefaultRTT is used for newly discovered nodes. Defaults to 30ms.
 	DefaultRTT time.Duration
 	// SoftDrop enables probabilistic dropping when overloaded.
-	// When true and a node exceeds the threshold, it is kept with probability
-	// 1 - threshold; otherwise it is skipped deterministically.
+	// When true and a node exceeds the threshold, it is dropped with
+	// probability 1 - threshold; otherwise it is skipped deterministically.
 	SoftDrop bool
 	// VersionFilter is an optional predicate. Only nodes that pass are considered.
 	VersionFilter NodeFilter
@@ -66,11 +66,25 @@ func (o *RTTSelectorOptions) withDefaults() *RTTSelectorOptions {
 	return o
 }
 
+// serviceResolver is the subset of registry.Registry used by RTTSelector.
+type serviceResolver interface {
+	GetService(name string, opts ...registry.GetOption) ([]*registry.Service, error)
+}
+
+// rttSource is the subset of RateLimiter used by RTTSelector.
+type rttSource interface {
+	HasService(addr string) bool
+	AllServiceAddrs() []string
+	AverageRTT(addr string) time.Duration
+	ShouldDrop(addr string, timeout time.Duration, threshold float64) bool
+	DelService(addr string)
+}
+
 // RTTSelector selects a User service backend address from registry nodes using
 // RTT + weight sorting.
 type RTTSelector struct {
-	reg     registry.Registry
-	limiter *RateLimiter
+	reg     serviceResolver
+	limiter rttSource
 	opts    *RTTSelectorOptions
 }
 
@@ -78,9 +92,13 @@ type RTTSelector struct {
 // limiter. Either argument may be nil for testing; Select will return an error
 // when it needs them and they are absent.
 func NewRTTSelector(reg registry.Registry, limiter *RateLimiter, opts *RTTSelectorOptions) *RTTSelector {
+	var rs rttSource
+	if limiter != nil {
+		rs = limiter
+	}
 	return &RTTSelector{
 		reg:     reg,
-		limiter: limiter,
+		limiter: rs,
 		opts:    opts.withDefaults(),
 	}
 }
@@ -99,7 +117,11 @@ func (s *RTTSelector) Select(serviceName, clientVersion string) (string, error) 
 		return "", err
 	}
 
-	tracked := s.limiter.AllServices()
+	tracked := s.limiter.AllServiceAddrs()
+	trackedSet := make(map[string]struct{}, len(tracked))
+	for _, addr := range tracked {
+		trackedSet[addr] = struct{}{}
+	}
 	var nodes []NodeScore
 
 	for _, svc := range services {
@@ -118,13 +140,14 @@ func (s *RTTSelector) Select(serviceName, clientVersion string) (string, error) 
 			}
 
 			var rtt time.Duration
-			if _, ok := tracked[addr]; ok {
-				delete(tracked, addr)
+			if _, ok := trackedSet[addr]; ok {
+				delete(trackedSet, addr)
 				rtt = s.limiter.AverageRTT(addr)
 				if s.limiter.ShouldDrop(addr, s.opts.Timeout, s.opts.Threshold) {
 					if s.opts.SoftDrop {
-						rate := float64(rand.Int63n(101)) / 100.0
-						if rate > s.opts.Threshold {
+						// Drop with probability 1 - threshold; keep with
+						// probability threshold.
+						if rand.Float64() > s.opts.Threshold {
 							continue
 						}
 					} else {
@@ -132,8 +155,9 @@ func (s *RTTSelector) Select(serviceName, clientVersion string) (string, error) 
 					}
 				}
 			} else {
+				// Newly discovered node: use the default RTT for ranking, but do
+				// not mutate the limiter while selecting.
 				rtt = s.opts.DefaultRTT
-				s.limiter.AddRTT(addr, rtt)
 			}
 
 			nodes = append(nodes, NodeScore{
@@ -145,7 +169,7 @@ func (s *RTTSelector) Select(serviceName, clientVersion string) (string, error) 
 	}
 
 	// Remove stale addresses that are no longer in the registry.
-	for addr := range tracked {
+	for addr := range trackedSet {
 		s.limiter.DelService(addr)
 	}
 
@@ -159,5 +183,25 @@ func (s *RTTSelector) Select(serviceName, clientVersion string) (string, error) 
 		}
 		return nodes[i].RTT < nodes[j].RTT
 	})
-	return nodes[0].Address, nil
+
+	return pickBestNode(nodes), nil
+}
+
+// pickBestNode returns a node from the front of the sorted slice.
+// When several nodes share the best (RTT, Weight), one is chosen uniformly at
+// random so that equal candidates are load-balanced.
+func pickBestNode(nodes []NodeScore) string {
+	best := nodes[0]
+	var tied int
+	for i := 1; i < len(nodes); i++ {
+		if nodes[i].RTT == best.RTT && nodes[i].Weight == best.Weight {
+			tied++
+		} else {
+			break
+		}
+	}
+	if tied == 0 {
+		return best.Address
+	}
+	return nodes[rand.Intn(tied+1)].Address
 }

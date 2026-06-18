@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"sync"
 	"testing"
 	"time"
 )
@@ -99,14 +100,56 @@ func TestRateLimiter_ShouldDrop(t *testing.T) {
 	}
 }
 
+func TestRateLimiter_ConcurrentAddAverage(t *testing.T) {
+	rl := NewRateLimiter()
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			addr := "u"
+			if id%2 == 0 {
+				addr = "v"
+			}
+			for j := 0; j < 100; j++ {
+				rl.AddRTT(addr, time.Duration(j)*time.Millisecond)
+				_ = rl.AverageRTT(addr)
+				if j == 50 {
+					rl.DelService(addr)
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// After concurrent adds, the tracker should still be queryable and the
+	// services that were added back should have a non-zero average.
+	if !rl.HasService("u") || !rl.HasService("v") {
+		t.Fatal("expected both services to exist after concurrent adds")
+	}
+	for _, addr := range []string{"u", "v"} {
+		avg := rl.AverageRTT(addr)
+		if avg <= 0 || avg >= 100*time.Millisecond {
+			t.Fatalf("average for %s out of expected range: %v", addr, avg)
+		}
+	}
+}
+
 func TestRateLimiter_CircularBuffer(t *testing.T) {
 	rl := NewRateLimiter()
 	// Push more than 100 samples and ensure the oldest are overwritten.
+	// The newest 100 samples are 50..149ms, so the average should be well
+	// above 0 and dominated by the newer high values.
 	for i := 0; i < 150; i++ {
 		rl.AddRTT("c", time.Duration(i)*time.Millisecond)
 	}
 	avg := rl.AverageRTT("c")
 	if avg == 0 {
 		t.Fatal("expected non-zero average after overflow")
+	}
+	// With only the newest 100 samples (50..149ms), the weighted average
+	// should be greater than 50ms.
+	if avg <= 50*time.Millisecond {
+		t.Fatalf("expected average to reflect newer samples, got %v", avg)
 	}
 }

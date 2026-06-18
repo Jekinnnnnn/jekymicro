@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"errors"
 	"io"
 	"net"
 	"sync"
@@ -30,28 +31,13 @@ func (p *Proxy) Wait() {
 
 func (p *Proxy) copyLoop(dst, src net.Conn, label string) {
 	defer p.wg.Done()
-	copied, err := io.Copy(dst, src)
-	if err != nil && !isClosedError(err) {
+	if _, err := io.Copy(dst, src); err != nil && !isClosedError(err) {
 		zap.L().Debug("proxy copy error", zap.String("direction", label), zap.Error(err))
 	}
-	_ = copied
 	// Close the write side of the destination to signal EOF to the other end.
 	if cw, ok := dst.(interface{ CloseWrite() error }); ok {
 		_ = cw.CloseWrite()
 	}
-}
-
-func isClosedError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if err == io.EOF {
-		return true
-	}
-	if opErr, ok := err.(*net.OpError); ok {
-		return !opErr.Temporary()
-	}
-	return false
 }
 
 // WSProxyOptions configures a WebSocket-to-net.Conn proxy.
@@ -87,9 +73,11 @@ func (o *WSProxyOptions) readBufSize() int {
 
 // WebSocketProxy pumps messages between a gorilla websocket.Conn and a net.Conn.
 type WebSocketProxy struct {
-	wg      sync.WaitGroup
-	close   sync.Once
-	closeCh chan struct{}
+	wg          sync.WaitGroup
+	closeOnce   sync.Once
+	closeCh     chan struct{}
+	wsConn      *websocket.Conn
+	backendConn net.Conn
 }
 
 // NewWebSocketProxy returns a ready-to-use WebSocketProxy.
@@ -99,9 +87,11 @@ func NewWebSocketProxy() *WebSocketProxy {
 
 // Start pumps messages in both directions and returns immediately.
 func (p *WebSocketProxy) Start(wsConn *websocket.Conn, backendConn net.Conn, opts *WSProxyOptions) {
+	p.wsConn = wsConn
+	p.backendConn = backendConn
 	p.wg.Add(2)
-	go p.wsToNet(wsConn, backendConn, opts)
-	go p.netToWs(wsConn, backendConn, opts)
+	go p.wsToNet(opts)
+	go p.netToWs(opts)
 }
 
 // Wait blocks until both pump directions have finished.
@@ -111,19 +101,21 @@ func (p *WebSocketProxy) Wait() {
 
 // Close stops both directions and closes the underlying connections once.
 func (p *WebSocketProxy) Close() {
-	p.close.Do(func() {
+	p.closeOnce.Do(func() {
 		close(p.closeCh)
+		if p.wsConn != nil {
+			_ = p.wsConn.Close()
+		}
+		if p.backendConn != nil {
+			_ = p.backendConn.Close()
+		}
 	})
 }
 
-func (p *WebSocketProxy) stop(wsConn *websocket.Conn, backendConn net.Conn) {
-	p.Close()
-	_ = wsConn.Close()
-	_ = backendConn.Close()
-}
-
-func (p *WebSocketProxy) wsToNet(wsConn *websocket.Conn, backendConn net.Conn, opts *WSProxyOptions) {
+func (p *WebSocketProxy) wsToNet(opts *WSProxyOptions) {
 	defer p.wg.Done()
+	wsConn := p.wsConn
+	backendConn := p.backendConn
 	for {
 		select {
 		case <-p.closeCh:
@@ -139,14 +131,14 @@ func (p *WebSocketProxy) wsToNet(wsConn *websocket.Conn, backendConn net.Conn, o
 			if !isWSClosedError(err) {
 				zap.L().Debug("gateway: websocket read error", zap.Error(err))
 			}
-			p.stop(wsConn, backendConn)
+			p.Close()
 			return
 		}
 
 		// Only accept configured message type; treat others as EOF.
 		if msgType != opts.messageType() {
 			zap.L().Debug("gateway: unexpected websocket message type", zap.Int("type", msgType))
-			p.stop(wsConn, backendConn)
+			p.Close()
 			return
 		}
 
@@ -157,14 +149,16 @@ func (p *WebSocketProxy) wsToNet(wsConn *websocket.Conn, backendConn net.Conn, o
 			if !isClosedError(err) {
 				zap.L().Debug("gateway: backend write error", zap.Error(err))
 			}
-			p.stop(wsConn, backendConn)
+			p.Close()
 			return
 		}
 	}
 }
 
-func (p *WebSocketProxy) netToWs(wsConn *websocket.Conn, backendConn net.Conn, opts *WSProxyOptions) {
+func (p *WebSocketProxy) netToWs(opts *WSProxyOptions) {
 	defer p.wg.Done()
+	wsConn := p.wsConn
+	backendConn := p.backendConn
 	buf := make([]byte, opts.readBufSize())
 	for {
 		select {
@@ -181,11 +175,14 @@ func (p *WebSocketProxy) netToWs(wsConn *websocket.Conn, backendConn net.Conn, o
 			if !isClosedError(err) {
 				zap.L().Debug("gateway: backend read error", zap.Error(err))
 			}
-			p.stop(wsConn, backendConn)
+			p.Close()
 			return
 		}
 		if n == 0 {
-			continue
+			// A zero-byte read with no error is not EOF for net.Conn; treat it
+			// as an unexpected close to avoid spinning.
+			p.Close()
+			return
 		}
 
 		if opts != nil && opts.WriteTimeout > 0 {
@@ -195,7 +192,7 @@ func (p *WebSocketProxy) netToWs(wsConn *websocket.Conn, backendConn net.Conn, o
 			if !isWSClosedError(err) {
 				zap.L().Debug("gateway: websocket write error", zap.Error(err))
 			}
-			p.stop(wsConn, backendConn)
+			p.Close()
 			return
 		}
 	}
@@ -208,8 +205,8 @@ func isWSClosedError(err error) bool {
 	if websocket.IsUnexpectedCloseError(err) || websocket.IsCloseError(err) {
 		return true
 	}
-	if opErr, ok := err.(*net.OpError); ok {
-		return !opErr.Temporary()
+	if errors.Is(err, net.ErrClosed) {
+		return true
 	}
 	return false
 }

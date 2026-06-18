@@ -131,6 +131,28 @@ func TestGateway_HTTPHandler_Proxy(t *testing.T) {
 	}
 }
 
+func TestGateway_HTTPHandler_Streaming(t *testing.T) {
+	ln := echoServer(t, "127.0.0.1:0")
+	defer ln.Close()
+
+	gw := NewGateway(&Options{
+		UserServiceName: ln.Addr().String(),
+	})
+
+	// Use a body larger than the default read buffer to exercise streaming.
+	body := bytes.NewReader(bytes.Repeat([]byte("x"), 64*1024))
+	req := httptest.NewRequest("POST", "/proxy", body)
+	w := httptest.NewRecorder()
+	gw.HTTPHandler().ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if w.Body.Len() != 64*1024 {
+		t.Fatalf("expected %d bytes, got %d", 64*1024, w.Body.Len())
+	}
+}
+
 // TestGateway_ServeListener tests full-duplex proxy through Gateway's TCP listener.
 func TestGateway_ServeListener(t *testing.T) {
 	// Start an echo user service.
