@@ -10,6 +10,7 @@ import (
 
 	"github.com/jekymicro/jekymicro/user/interfaces"
 	usernet "github.com/jekymicro/jekymicro/user/net"
+	"github.com/jekymicro/jekymicro/user/registry"
 	"github.com/jekymicro/jekymicro/user/session"
 	"go.uber.org/zap"
 )
@@ -25,7 +26,7 @@ type Config struct {
 	Logger        *zap.Logger
 	ClientChSize  int
 	ServiceChSize int
-	Cyclic        func(ctx context.Context, s *session.DefaultSession)
+	Registry      *registry.Registry
 }
 
 // DefaultConfig returns a Config with sensible defaults.
@@ -102,16 +103,12 @@ func (m *Manager) OnConnect(ctx context.Context, conn net.Conn) (interfaces.Sess
 func (m *Manager) newSessionLifecycle() *session.SessionLifecycle {
 	return &session.SessionLifecycle{
 		Logger: m.cfg.Logger,
+		Registry: m.cfg.Registry,
 		OnConnChange: func(sess *session.DefaultSession, oldConn, newConn net.Conn) {
 			if err := m.SwapConn(context.Background(), oldConn, newConn, sess); err != nil {
 				if m.cfg.Logger != nil {
 					m.cfg.Logger.Error("conn swap failed", zap.Error(err))
 				}
-			}
-		},
-		Cyclic: func(ctx context.Context, sess *session.DefaultSession) {
-			if m.cfg.Cyclic != nil {
-				m.cfg.Cyclic(ctx, sess)
 			}
 		},
 		ClientChSize:  m.cfg.ClientChSize,

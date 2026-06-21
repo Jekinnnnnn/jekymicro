@@ -50,6 +50,10 @@ func (p *pluginRegistrar) ReplaceForward(msgId uint32, h pluginapi.ForwardProtoH
 	p.registry.RegisterForward(msgId, adaptForward(h))
 }
 
+func (p *pluginRegistrar) ReplaceCyclic(id uint32, h pluginapi.CyclicHandler) {
+	p.registry.RegisterCyclic(id, adaptCyclic(h))
+}
+
 func adaptCS(h pluginapi.CSProtoHandler) registry.CSProtoHandler {
 	return func(agent interfaces.Session, base *protocol.Base) error {
 		return h(&pluginAgent{agent: agent}, base)
@@ -65,6 +69,12 @@ func adaptSS(h pluginapi.SSProtoHandler) registry.SSProtoHandler {
 func adaptForward(h pluginapi.ForwardProtoHandler) registry.ForwardProtoHandler {
 	return func(agent interfaces.Session, base *protocol.Base) error {
 		return h(&pluginAgent{agent: agent}, base)
+	}
+}
+
+func adaptCyclic(h pluginapi.CyclicHandler) registry.CyclicHandler {
+	return func(ctx context.Context, agent interfaces.Session) error {
+		return h(&pluginAgent{agent: agent})
 	}
 }
 

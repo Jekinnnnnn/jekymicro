@@ -17,6 +17,9 @@ type CSProtoHandler func(agent Agent, base *protocol.Base) error
 type SSProtoHandler func(agent Agent, base *protocol.Base) error
 type ForwardProtoHandler func(agent Agent, base *protocol.Base) error
 
+// CyclicHandler is called once per second for every active session.
+type CyclicHandler func(agent Agent) error
+
 // Registrar is the host-side object passed into a plugin. It allows the plugin
 // to replace handlers at runtime. Each Replace* call overwrites the previous
 // handler for the same MsgId, keeping only the latest replacement.
@@ -24,4 +27,5 @@ type Registrar interface {
 	ReplaceCS(msgId uint32, h CSProtoHandler)
 	ReplaceSS(msgId uint32, h SSProtoHandler)
 	ReplaceForward(msgId uint32, h ForwardProtoHandler)
+	ReplaceCyclic(id uint32, h CyclicHandler)
 }

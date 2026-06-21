@@ -74,6 +74,12 @@ func New(opts ...Option) *Service {
 	for _, opt := range opts {
 		opt(s)
 	}
+	if s.cyclic != nil {
+		s.registry.RegisterCyclic(0, func(ctx context.Context, agent interfaces.Session) error {
+			s.cyclic(ctx, agent)
+			return nil
+		})
+	}
 	if s.writerPool == nil {
 		s.writerPool = usernet.InitAllWriteWorker()
 	}
@@ -88,11 +94,7 @@ func New(opts ...Option) *Service {
 			Logger:        s.logger,
 			ClientChSize:  s.clientChSize,
 			ServiceChSize: s.serviceChSize,
-			Cyclic: func(ctx context.Context, sess *session.DefaultSession) {
-				if s.cyclic != nil {
-					s.cyclic(ctx, sess)
-				}
-			},
+			Registry:      s.registry,
 		})
 	}
 	return s

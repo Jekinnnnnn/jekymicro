@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"context"
+	"errors"
 	"net"
 	"testing"
 
@@ -67,6 +68,43 @@ func TestPluginRegistrar_ReplaceForward(t *testing.T) {
 		return nil
 	})
 	if err := reg.Dispatch(fakePluginAgent{}, &protocol.Base{MsgId: 3}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPluginRegistrar_ReplaceCyclic(t *testing.T) {
+	reg := registry.New()
+	pr := &pluginRegistrar{registry: reg}
+
+	called := false
+	pr.ReplaceCyclic(1, func(agent pluginapi.Agent) error {
+		called = true
+		if agent.UID() != 42 {
+			t.Fatalf("expected uid 42, got %d", agent.UID())
+		}
+		return nil
+	})
+
+	if err := reg.InvokeCyclic(context.Background(), fakePluginAgent{}); err != nil {
+		t.Fatal(err)
+	}
+	if !called {
+		t.Fatal("expected cyclic handler to be called")
+	}
+}
+
+func TestPluginRegistrar_ReplaceCyclic_Override(t *testing.T) {
+	reg := registry.New()
+	pr := &pluginRegistrar{registry: reg}
+
+	pr.ReplaceCyclic(1, func(agent pluginapi.Agent) error {
+		return errors.New("first")
+	})
+	pr.ReplaceCyclic(1, func(agent pluginapi.Agent) error {
+		return nil
+	})
+
+	if err := reg.InvokeCyclic(context.Background(), fakePluginAgent{}); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jekymicro/jekymicro/protocol"
+	"github.com/jekymicro/jekymicro/user/registry"
 	"go.uber.org/zap"
 )
 
@@ -26,7 +27,7 @@ type serviceMsg struct {
 // SessionLifecycle manages the goroutines for a single session.
 type SessionLifecycle struct {
 	Logger        *zap.Logger
-	Cyclic        func(ctx context.Context, s *DefaultSession)
+	Registry      *registry.Registry
 	OnConnChange  func(s *DefaultSession, oldConn, newConn net.Conn)
 	ClientChSize  int
 	ServiceChSize int
@@ -159,8 +160,10 @@ func (lc *SessionLifecycle) mainLoop(s *DefaultSession) {
 				_ = conn.Close()
 			}
 		case <-lc.ticker.C:
-			if lc.Cyclic != nil {
-				lc.Cyclic(lc.ctx, s)
+			if lc.Registry != nil {
+				if err := lc.Registry.InvokeCyclic(lc.ctx, s); err != nil {
+					lc.log("cyclic handler error", err)
+				}
 			}
 		}
 	}
