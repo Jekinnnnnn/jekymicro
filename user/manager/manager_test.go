@@ -70,6 +70,34 @@ func TestManager_OnConnect_CreatesSession(t *testing.T) {
 	}
 }
 
+func TestManager_RegisterOnConnect(t *testing.T) {
+	m := New(testManagerConfig())
+	defer m.StopAll(context.Background())
+
+	conn := testutil.NewMockConn()
+	agent, err := m.RegisterOnConnect(context.Background(), conn, "u1", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if agent == nil {
+		t.Fatal("expected agent")
+	}
+	if agent.UserID() != "u1" {
+		t.Fatalf("expected userID u1, got %s", agent.UserID())
+	}
+	if agent.UID() != 1 {
+		t.Fatalf("expected uid 1, got %d", agent.UID())
+	}
+
+	got, err := m.GetAgent(context.Background(), "u1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != agent {
+		t.Fatal("expected registered agent")
+	}
+}
+
 func TestManager_RegisterGetAgent(t *testing.T) {
 	m := New(testManagerConfig())
 	defer m.StopAll(context.Background())

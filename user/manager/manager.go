@@ -100,6 +100,15 @@ func (m *Manager) OnConnect(ctx context.Context, conn net.Conn) (interfaces.Sess
 	return sess, nil
 }
 
+// RegisterOnConnect combines OnConnect and RegisterAgent: it creates a session
+// from conn and immediately promotes it to a real agent for userID/uid.
+func (m *Manager) RegisterOnConnect(ctx context.Context, conn net.Conn, userID string, uid uint64) (interfaces.Session, error) {
+	if _, err := m.OnConnect(ctx, conn); err != nil {
+		return nil, err
+	}
+	return m.RegisterAgent(ctx, conn, userID, uid)
+}
+
 func (m *Manager) newSessionLifecycle() *session.SessionLifecycle {
 	return &session.SessionLifecycle{
 		Logger: m.cfg.Logger,
