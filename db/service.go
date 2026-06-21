@@ -81,6 +81,12 @@ func (c *DBClient) BlockQuery(ctx context.Context, serviceName string, queryType
 	return resp.Result, nil
 }
 
+// Query is an alias for BlockQuery so *DBClient satisfies interfaces that
+// expect a Query method.
+func (c *DBClient) Query(ctx context.Context, serviceName string, queryType uint32, args []byte, opts ...client.CallOption) ([]byte, error) {
+	return c.BlockQuery(ctx, serviceName, queryType, args, opts...)
+}
+
 // AsyncQuery calls the DB service asynchronously (fire-and-forget).
 func (c *DBClient) AsyncQuery(ctx context.Context, serviceName string, queryType uint32, args []byte, opts ...client.CallOption) error {
 	req := c.client.NewRequest(serviceName, "DBService.AsyncQuery", &QueryRequest{

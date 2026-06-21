@@ -61,6 +61,13 @@ func WithLifecycle(l *registry.LifecycleRegistry) Option { return func(s *Servic
 func WithManager(m *manager.Manager) Option              { return func(s *Service) { s.manager = m } }
 func WithWriterPool(w *usernet.WriteWorkerList) Option   { return func(s *Service) { s.writerPool = w } }
 
+// SetDBClient configures the global DB client and service name used by
+// Session.CallDB. It is a convenience wrapper for applications that do not
+// want to import the internal db package directly.
+func SetDBClient(c interfaces.DBClient, name string) {
+	db.Set(c, name)
+}
+
 // New creates a Service with the supplied options.
 func New(opts ...Option) *Service {
 	ctx, cancel := context.WithCancel(context.Background())
