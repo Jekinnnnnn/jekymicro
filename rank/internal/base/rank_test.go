@@ -1,0 +1,96 @@
+package base
+
+import (
+	"testing"
+	"time"
+
+	"github.com/jekymicro/jekymicro/rank/internal/const"
+	rankmodel "github.com/jekymicro/jekymicro/rank/internal/model"
+	"github.com/jekymicro/jekymicro/pool"
+
+	"github.com/stretchr/testify/assert"
+)
+
+func init() {
+	_ = pool.Init(10)
+}
+
+func TestNewLogicRank(t *testing.T) {
+	rank := NewLogicRank("r1", "cfg1", 5, nil)
+	assert.NotNil(t, rank)
+	assert.Equal(t, "r1", rank.GetRankID())
+	assert.Equal(t, "cfg1", rank.GetRankConfigID())
+	assert.Equal(t, 5, rank.GetPeriod())
+	assert.Equal(t, uint32(rankconst.StatusOpening), rank.GetStatus())
+	assert.NotNil(t, rank.GetRankList())
+	assert.NotNil(t, rank.GetLastRankList())
+}
+
+func TestGetSaveDBRank(t *testing.T) {
+	rank := NewLogicRank("r1", "cfg1", 1, nil)
+	rank.rankList.Insert(&Item{RankItem: rankmodel.RankItem{ID: "a", Score: 100}})
+	rank.rankList.Insert(&Item{RankItem: rankmodel.RankItem{ID: "b", Score: 90}})
+	rank.lastRankList.Insert(&Item{RankItem: rankmodel.RankItem{ID: "c", Score: 80}})
+
+	db := GetSaveDBRank(rank)
+	assert.Equal(t, 1, db.Period)
+	assert.Len(t, db.List, 2)
+	assert.Len(t, db.LastList, 1)
+}
+
+func TestOnTick(t *testing.T) {
+	rank := NewLogicRank("r1", "cfg1", 1, nil)
+	rank.status = rankconst.StatusOpening
+	rank.saveTick = 2
+
+	onTick(rank)
+	assert.Equal(t, 1, rank.saveTick)
+
+	onTick(rank)
+	assert.Equal(t, RANK_SAVE_TICK, rank.saveTick)
+}
+
+func TestGoNextRound(t *testing.T) {
+	rank := NewLogicRank("r1", "test-daily", 0, nil)
+	now := time.Now()
+	// Without a real data config, GoNextRound will fail and close the rank.
+	ok := GoNextRound(rank, true, now)
+	assert.False(t, ok)
+	assert.Equal(t, uint32(rankconst.StatusClosed), rank.GetStatus())
+}
+
+func TestCheckNewRound(t *testing.T) {
+	rank := NewLogicRank("r1", "missing-cfg", 0, nil)
+	expired, _ := CheckNewRound(rank, true)
+	assert.False(t, expired) // config missing -> early return, no change
+}
+
+func TestBeforeStop(t *testing.T) {
+	rank := NewLogicRank("r1", "cfg1", 1, nil)
+	beforeStop(rank)
+	assert.Equal(t, uint32(rankconst.StatusOpening), rank.GetStatus()) // status unchanged by beforeStop
+}
+
+func TestMainLoopLifecycle(t *testing.T) {
+	rank := NewLogicRank("r1", "cfg1", 1, nil)
+	go mainLoop(rank)
+	// Give mainLoop a moment to start.
+	time.Sleep(50 * time.Millisecond)
+
+	// Send a message and wait for response.
+	resp := make(chan interface{}, 1)
+	msg := Message{Type: "ping", Response: resp}
+	rank.rankCh <- msg
+	select {
+	case <-resp:
+		// ok
+	case <-time.After(time.Second):
+		t.Fatal("message response timeout")
+	}
+
+	// Trigger close.
+	beforeStop(rank)
+	// After beforeStop, closeCh is closed; mainLoop should exit.
+	// Give it a moment.
+	time.Sleep(50 * time.Millisecond)
+}
