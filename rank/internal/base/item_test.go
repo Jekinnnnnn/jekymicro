@@ -4,7 +4,7 @@ import (
 	"testing"
 
 	rankmodel "github.com/jekymicro/jekymicro/rank/internal/model"
-	sortedset "yverse-pkg/sortedset"
+	sortedset "github.com/jekymicro/jekymicro/submodule/pkg/sortedset"
 )
 
 var _ sortedset.ISortElement = (*Item)(nil)

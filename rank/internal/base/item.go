@@ -2,7 +2,7 @@ package base
 
 import (
 	rankmodel "github.com/jekymicro/jekymicro/rank/internal/model"
-	sortedset "yverse-pkg/sortedset"
+	sortedset "github.com/jekymicro/jekymicro/submodule/pkg/sortedset"
 )
 
 // Item wraps RankItem to satisfy sortedset.ISortElement.

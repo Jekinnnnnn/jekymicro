@@ -2,8 +2,8 @@ package prof
 
 import (
 	"runtime"
-	"yverse-pkg/args"
-	"yverse-pkg/zaplog"
+	"github.com/jekymicro/jekymicro/submodule/pkg/args"
+	"github.com/jekymicro/jekymicro/submodule/pkg/zaplog"
 )
 
 func PrintInUseMemoryWithMB(from string) {

@@ -7,8 +7,8 @@ import (
 	"path/filepath"
 	"time"
 
-	"yverse-pkg/args"
-	"yverse-pkg/config"
+	"github.com/jekymicro/jekymicro/submodule/pkg/args"
+	"github.com/jekymicro/jekymicro/submodule/pkg/config"
 
 	rotatelogs "github.com/lestrrat-go/file-rotatelogs"
 	"go.uber.org/zap"

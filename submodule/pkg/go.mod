@@ -1,4 +1,4 @@
-module yverse-pkg
+module github.com/jekymicro/jekymicro/submodule/pkg
 
 go 1.21.0
 

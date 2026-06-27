@@ -3,7 +3,7 @@ package snowflake
 import (
 	"errors"
 	"sync"
-	utilDate "yverse-pkg/util/date"
+	utilDate "github.com/jekymicro/jekymicro/submodule/pkg/util/date"
 )
 
 const (

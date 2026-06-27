@@ -2,9 +2,9 @@ package util
 
 import (
 	"fmt"
-	pkgAlert "yverse-pkg/alert"
-	"yverse-pkg/args"
-	utilDate "yverse-pkg/util/date"
+	pkgAlert "github.com/jekymicro/jekymicro/submodule/pkg/alert"
+	"github.com/jekymicro/jekymicro/submodule/pkg/args"
+	utilDate "github.com/jekymicro/jekymicro/submodule/pkg/util/date"
 )
 
 /*

@@ -1,7 +1,7 @@
 package sortedset
 
 import (
-	skiplist "yverse-pkg/skiplist"
+	skiplist "github.com/jekymicro/jekymicro/submodule/pkg/skiplist"
 )
 
 type ISortElement interface {

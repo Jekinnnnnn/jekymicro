@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	cfg "yverse-pkg/config"
+	cfg "github.com/jekymicro/jekymicro/submodule/pkg/config"
 
 	"github.com/redis/go-redis/v9"
 )

@@ -6,6 +6,7 @@ require (
 	github.com/asim/go-micro/v3 v3.7.1
 	github.com/fsnotify/fsnotify v1.9.0
 	github.com/gofrs/flock v0.8.1
+	github.com/jekymicro/jekymicro/submodule/pkg v0.0.0
 	github.com/panjf2000/ants/v2 v2.11.0
 	go.uber.org/zap v1.27.0
 	gopkg.in/yaml.v3 v3.0.1
@@ -29,5 +30,6 @@ require (
 
 replace (
 	github.com/asim/go-micro/v3 => ./submodule/go-micro
+	github.com/jekymicro/jekymicro/submodule/pkg => ./submodule/pkg
 	github.com/nacos-group/nacos-sdk-go/v2 => ./submodule/nacos-sdk
 )

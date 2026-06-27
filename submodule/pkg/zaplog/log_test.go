@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"testing"
 
-	"yverse-pkg/config"
+	"github.com/jekymicro/jekymicro/submodule/pkg/config"
 
 	"go.uber.org/zap"
 )
