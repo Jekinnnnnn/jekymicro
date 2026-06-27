@@ -1,0 +1,170 @@
+package dispatch
+
+import (
+	"errors"
+	"fmt"
+	"sync"
+
+	"github.com/jekymicro/jekymicro/rank/internal/base"
+	rankmodel "github.com/jekymicro/jekymicro/rank/internal/model"
+	"go.uber.org/zap"
+)
+
+// Store is the minimal interface required by the dispatch layer to load
+// persisted period ranks.  The full implementation lives in rank/store (Task 8).
+type Store interface {
+	LoadAll() ([]PeriodRank, error)
+}
+
+// PeriodRank represents a single persisted rank record returned by Store.
+type PeriodRank struct {
+	RankID       string
+	RankConfigID string
+	DBSaveRank   rankmodel.DBSaveRank
+}
+
+// IRank abstracts the creation / restoration of a rank instance.
+// In the base_rank MVP only rank type 0 (common user rank) is supported.
+type IRank interface {
+	InitRank(rankID, rankConfigID string) (chan base.Message, error)
+	Start(rankID, rankConfigID string, ext base.IExtension, dbRank rankmodel.DBSaveRank) (chan base.Message, error)
+}
+
+var (
+	rankMessageCh sync.Map // rankID -> chan base.Message
+	rankModule    = map[int]IRank{}
+)
+
+func init() {
+	// Base_rank MVP: register the common user rank (type 0).
+	// The concrete implementation delegates to base.InitRank and base.Start.
+	rankModule[0] = baseRankModule{}
+}
+
+// baseRankModule is the IRank adapter for the built-in base rank.
+type baseRankModule struct{}
+
+func (baseRankModule) InitRank(rankID, rankConfigID string) (chan base.Message, error) {
+	return base.InitRank(rankID, rankConfigID, nil)
+}
+
+func (baseRankModule) Start(rankID, rankConfigID string, ext base.IExtension, dbRank rankmodel.DBSaveRank) (chan base.Message, error) {
+	return base.Start(rankID, rankConfigID, ext, dbRank)
+}
+
+// InitAllRank loads all period ranks from store, deduplicates by rankID,
+// and starts each rank via its registered module.
+func InitAllRank(store Store) error {
+	if store == nil {
+		return errors.New("store is nil")
+	}
+
+	list, err := store.LoadAll()
+	if err != nil {
+		return err
+	}
+
+	zap.L().Info("InitAllRank loaded ranks from store", zap.Int("count", len(list)))
+
+	seen := make(map[string]struct{}, len(list))
+	for _, pr := range list {
+		if _, dup := seen[pr.RankID]; dup {
+			zap.L().Warn("InitAllRank duplicate rankID, skipping", zap.String("rankID", pr.RankID))
+			continue
+		}
+		seen[pr.RankID] = struct{}{}
+
+		// For MVP we only support rank type 0 (common user rank).
+		module, ok := rankModule[0]
+		if !ok {
+			continue
+		}
+
+		if _, exists := rankMessageCh.Load(pr.RankID); exists {
+			zap.L().Warn("InitAllRank rankID already exists in rankMessageCh, skipping", zap.String("rankID", pr.RankID))
+			continue
+		}
+
+		ch, err := module.Start(pr.RankID, pr.RankConfigID, nil, pr.DBSaveRank)
+		if err != nil {
+			return err
+		}
+		if ch != nil {
+			rankMessageCh.Store(pr.RankID, ch)
+		}
+	}
+	return nil
+}
+
+// CloseAllRank sends a stop message to every running rank and waits for
+// acknowledgement, then removes the entry from the map.
+func CloseAllRank() {
+	rankMessageCh.Range(func(key, value interface{}) bool {
+		ch := value.(chan base.Message)
+		rankID := key.(string)
+
+		resp := make(chan interface{}, 1)
+		ch <- base.Message{Type: "stop", Response: resp}
+		<-resp
+
+		zap.L().Info("CloseAllRank stopped rank", zap.String("rankID", rankID))
+		rankMessageCh.Delete(key)
+		return true
+	})
+}
+
+// DisConnectRank removes a rank's message channel from the dispatch map.
+// Typically called when a rank has expired or been explicitly closed.
+func DisConnectRank(rankID string) {
+	rankMessageCh.Delete(rankID)
+}
+
+// getRankMessageChannel returns the existing channel for rankID or lazily
+// creates one via the registered module (InitRank).
+func getRankMessageChannel(rankID, rankConfigID string) (chan base.Message, error) {
+	if ch, ok := rankMessageCh.Load(rankID); ok {
+		return ch.(chan base.Message), nil
+	}
+
+	module, ok := rankModule[0]
+	if !ok {
+		return nil, errors.New("rank miss handler")
+	}
+
+	newCh, err := module.InitRank(rankID, rankConfigID)
+	if err != nil {
+		return nil, err
+	}
+	rankMessageCh.Store(rankID, newCh)
+	return newCh, nil
+}
+
+// QueryRank sends a single typed message to the rank and waits for the
+// response.  The caller is responsible for type-asserting the result.
+func QueryRank(rankID, rankConfigID, msgType string, args interface{}) (interface{}, error) {
+	ch, err := getRankMessageChannel(rankID, rankConfigID)
+	if err != nil {
+		return nil, err
+	}
+
+	resp := make(chan interface{}, 1)
+	ch <- base.Message{Type: msgType, Args: args, Response: resp}
+	return <-resp, nil
+}
+
+// BatchQueryRank sends a batch of messages to the rank and waits for the
+// aggregated [][]byte response.
+func BatchQueryRank(rankID, rankConfigID string, msgs []base.Message) ([][]byte, error) {
+	ch, err := getRankMessageChannel(rankID, rankConfigID)
+	if err != nil {
+		return nil, err
+	}
+
+	resp := make(chan interface{}, 1)
+	ch <- base.Message{Type: "batch", Args: msgs, Response: resp}
+	raw := <-resp
+	if raw == nil {
+		return nil, fmt.Errorf("batch query rank=%s returned nil", rankID)
+	}
+	return raw.([][]byte), nil
+}
