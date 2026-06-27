@@ -45,7 +45,7 @@ func TestWebSocketProxy_Bidirectional(t *testing.T) {
 	defer backendLn.Close()
 
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
-	var proxy *WebSocketProxy
+	var proxy *WebSocketBridge
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		wsConn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -61,7 +61,7 @@ func TestWebSocketProxy_Bidirectional(t *testing.T) {
 		}
 		defer backendConn.Close()
 
-		proxy = NewWebSocketProxy()
+		proxy = NewWebSocketBridge()
 		proxy.Start(wsConn, backendConn, &WSProxyOptions{MessageType: websocket.BinaryMessage})
 		proxy.Wait()
 	}))

@@ -39,7 +39,6 @@ var (
 	WithConfigClient   = app.WithConfigClient
 	WithHTTPHandler    = app.WithHTTPHandler
 	WithHTTPAddr       = app.WithHTTPAddr
-	WithProxyTransport = app.WithProxyTransport
 	WithCustomListener = app.WithCustomListener
 	WithPacketHandler  = app.WithPacketHandler
 	WithQueryRouter    = app.WithQueryRouter

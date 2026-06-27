@@ -9,11 +9,16 @@ import (
 )
 
 func main() {
+	proxy, err := gateway.NewTCPProxy(":8082")
+	if err != nil {
+		log.Fatalf("[gateway] proxy init failed: %v", err)
+	}
+
 	appOpts, _, err := gateway.WithGateway(&gateway.GatewayOptions{
 		HTTPAddr:        ":8081",
-		ProxyListenAddr: ":8082",
 		UserServiceName: "gw-user-db-user",
 		Selector:        selector.NewSelector(),
+		Proxy:           proxy,
 	})
 	if err != nil {
 		log.Fatalf("[gateway] init failed: %v", err)

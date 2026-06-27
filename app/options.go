@@ -57,9 +57,8 @@ type Options struct {
 	ConfigClient ConfigClient
 
 	// Gateway mode extensions.
-	HTTPAddr       string
-	HTTPHandler    http.Handler
-	ProxyTransport transport.ProxyTransport
+	HTTPAddr    string
+	HTTPHandler http.Handler
 
 	// User mode extensions.
 	CustomListener net.Listener
@@ -197,13 +196,6 @@ func WithHTTPAddr(addr string) Option {
 func WithHTTPHandler(h http.Handler) Option {
 	return func(o *Options) {
 		o.HTTPHandler = h
-	}
-}
-
-// WithProxyTransport sets the byte-proxy transport for Gateway mode.
-func WithProxyTransport(t transport.ProxyTransport) Option {
-	return func(o *Options) {
-		o.ProxyTransport = t
 	}
 }
 

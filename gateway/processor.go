@@ -134,6 +134,24 @@ func (p *ConnectionProcessor) Stop() {
 		p.mu.Unlock()
 
 		p.wg.Wait()
+
+		// Drain any connections that were submitted to the channel but not yet
+		// picked up by the run loop, so pending clients are not abandoned.
+		drain:
+		for {
+			select {
+			case cc, ok := <-p.connCh:
+				if !ok {
+					break drain
+				}
+				p.inFlight.Add(1)
+				p.handle(cc)
+				p.inFlight.Done()
+			default:
+				break drain
+			}
+		}
+
 		p.inFlight.Wait()
 		close(p.connCh)
 		p.pool.Release()

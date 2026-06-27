@@ -56,7 +56,7 @@ func TestProxy_FullDuplex(t *testing.T) {
 	}
 	defer serverConn.Close()
 
-	proxy := &Proxy{}
+	proxy := &ConnBridge{}
 	proxy.Start(clientRemote, serverConn)
 
 	// Send from client through proxy to echo server and back.
@@ -197,5 +197,127 @@ func TestGateway_ServeListener(t *testing.T) {
 	}
 	if string(resp) != "through-gateway" {
 		t.Fatalf("expected 'through-gateway', got %q", string(resp))
+	}
+}
+
+func TestTCPProxy(t *testing.T) {
+	userLn := echoServer(t, "127.0.0.1:0")
+	defer userLn.Close()
+
+	proxy, err := NewTCPProxy("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("new tcp proxy failed: %v", err)
+	}
+	defer proxy.Close()
+
+	gw := NewGateway(&Options{
+		UserServiceName: userLn.Addr().String(),
+		Proxy:           proxy,
+	})
+
+	_, ln, err := proxy.Setup(gw)
+	if err != nil {
+		t.Fatalf("setup failed: %v", err)
+	}
+	if ln == nil {
+		t.Fatal("expected a listener")
+	}
+
+	go gw.ServeListener(ln)
+
+	clientConn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("dial proxy failed: %v", err)
+	}
+	defer clientConn.Close()
+
+	if _, err := clientConn.Write([]byte("tcp-proxy")); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+	if cw, ok := clientConn.(*net.TCPConn); ok {
+		cw.CloseWrite()
+	}
+
+	clientConn.SetReadDeadline(time.Now().Add(time.Second))
+	resp, err := io.ReadAll(clientConn)
+	if err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	if string(resp) != "tcp-proxy" {
+		t.Fatalf("expected echo, got %q", string(resp))
+	}
+}
+
+func TestUnixProxy(t *testing.T) {
+	userLn := echoServer(t, "127.0.0.1:0")
+	defer userLn.Close()
+
+	addr := t.TempDir() + "/gateway.sock"
+	proxy, err := NewUnixProxy(addr)
+	if err != nil {
+		t.Fatalf("new unix proxy failed: %v", err)
+	}
+	defer proxy.Close()
+
+	gw := NewGateway(&Options{
+		UserServiceName: userLn.Addr().String(),
+		Proxy:           proxy,
+	})
+
+	_, ln, err := proxy.Setup(gw)
+	if err != nil {
+		t.Fatalf("setup failed: %v", err)
+	}
+	if ln == nil {
+		t.Fatal("expected a listener")
+	}
+
+	go gw.ServeListener(ln)
+
+	clientConn, err := net.Dial("unix", addr)
+	if err != nil {
+		t.Fatalf("dial proxy failed: %v", err)
+	}
+	defer clientConn.Close()
+
+	if _, err := clientConn.Write([]byte("unix-proxy")); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+
+	clientConn.SetReadDeadline(time.Now().Add(time.Second))
+	buf := make([]byte, 16)
+	n, err := clientConn.Read(buf)
+	if err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	if string(buf[:n]) != "unix-proxy" {
+		t.Fatalf("expected echo, got %q", string(buf[:n]))
+	}
+}
+
+func TestWebSocketProxy_Setup(t *testing.T) {
+	gw := NewGateway(&Options{UserServiceName: "127.0.0.1:1"})
+	proxy := NewWebSocketProxy(&WebSocketProxyConfig{Path: "/connect"})
+
+	handler, ln, err := proxy.Setup(gw)
+	if err != nil {
+		t.Fatalf("setup failed: %v", err)
+	}
+	if ln != nil {
+		t.Fatal("expected no listener for websocket proxy")
+	}
+	if handler == nil {
+		t.Fatal("expected an http.Handler")
+	}
+	defer proxy.Close()
+
+	// Verify the WebSocket path is registered on the handler mux.
+	req := httptest.NewRequest("GET", "http://localhost/connect", nil)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	// Without a valid WebSocket handshake the upgrade will fail, but a 400
+	// (or similar) confirms the route is registered.
+	if w.Code == http.StatusNotFound {
+		t.Fatalf("websocket path not registered")
 	}
 }

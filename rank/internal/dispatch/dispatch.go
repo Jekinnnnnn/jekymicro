@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"sync"
 
+	"time"
+
 	"github.com/jekymicro/jekymicro/rank/internal/base"
 	rankmodel "github.com/jekymicro/jekymicro/rank/internal/model"
 	"go.uber.org/zap"
@@ -105,9 +107,12 @@ func CloseAllRank() {
 
 		resp := make(chan interface{}, 1)
 		ch <- base.Message{Type: "stop", Response: resp}
-		<-resp
-
-		zap.L().Info("CloseAllRank stopped rank", zap.String("rankID", rankID))
+		select {
+		case <-resp:
+			zap.L().Info("CloseAllRank stopped rank", zap.String("rankID", rankID))
+		case <-time.After(5 * time.Second):
+			zap.L().Error("CloseAllRank timeout waiting for rank stop response", zap.String("rankID", rankID))
+		}
 		rankMessageCh.Delete(key)
 		return true
 	})

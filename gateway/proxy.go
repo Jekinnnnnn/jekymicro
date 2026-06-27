@@ -11,25 +11,25 @@ import (
 	"go.uber.org/zap"
 )
 
-// Proxy holds a pair of connections and pumps data in both directions.
-type Proxy struct {
+// ConnBridge holds a pair of connections and pumps data in both directions.
+type ConnBridge struct {
 	wg sync.WaitGroup
 }
 
 // Start begins full-duplex forwarding between clientConn and serverConn.
 // It returns immediately; the forwarding happens in background goroutines.
-func (p *Proxy) Start(clientConn, serverConn net.Conn) {
+func (p *ConnBridge) Start(clientConn, serverConn net.Conn) {
 	p.wg.Add(2)
 	go p.copyLoop(clientConn, serverConn, "server->client")
 	go p.copyLoop(serverConn, clientConn, "client->server")
 }
 
 // Wait blocks until both directions have finished (at least one side closed).
-func (p *Proxy) Wait() {
+func (p *ConnBridge) Wait() {
 	p.wg.Wait()
 }
 
-func (p *Proxy) copyLoop(dst, src net.Conn, label string) {
+func (p *ConnBridge) copyLoop(dst, src net.Conn, label string) {
 	defer p.wg.Done()
 	if _, err := io.Copy(dst, src); err != nil && !isClosedError(err) {
 		zap.L().Debug("proxy copy error", zap.String("direction", label), zap.Error(err))
@@ -71,8 +71,8 @@ func (o *WSProxyOptions) readBufSize() int {
 	return o.ReadBufSize
 }
 
-// WebSocketProxy pumps messages between a gorilla websocket.Conn and a net.Conn.
-type WebSocketProxy struct {
+// WebSocketBridge pumps messages between a gorilla websocket.Conn and a net.Conn.
+type WebSocketBridge struct {
 	wg          sync.WaitGroup
 	closeOnce   sync.Once
 	closeCh     chan struct{}
@@ -80,13 +80,13 @@ type WebSocketProxy struct {
 	backendConn net.Conn
 }
 
-// NewWebSocketProxy returns a ready-to-use WebSocketProxy.
-func NewWebSocketProxy() *WebSocketProxy {
-	return &WebSocketProxy{closeCh: make(chan struct{})}
+// NewWebSocketBridge returns a ready-to-use WebSocketBridge.
+func NewWebSocketBridge() *WebSocketBridge {
+	return &WebSocketBridge{closeCh: make(chan struct{})}
 }
 
 // Start pumps messages in both directions and returns immediately.
-func (p *WebSocketProxy) Start(wsConn *websocket.Conn, backendConn net.Conn, opts *WSProxyOptions) {
+func (p *WebSocketBridge) Start(wsConn *websocket.Conn, backendConn net.Conn, opts *WSProxyOptions) {
 	p.wsConn = wsConn
 	p.backendConn = backendConn
 	p.wg.Add(2)
@@ -95,12 +95,12 @@ func (p *WebSocketProxy) Start(wsConn *websocket.Conn, backendConn net.Conn, opt
 }
 
 // Wait blocks until both pump directions have finished.
-func (p *WebSocketProxy) Wait() {
+func (p *WebSocketBridge) Wait() {
 	p.wg.Wait()
 }
 
 // Close stops both directions and closes the underlying connections once.
-func (p *WebSocketProxy) Close() {
+func (p *WebSocketBridge) Close() {
 	p.closeOnce.Do(func() {
 		close(p.closeCh)
 		if p.wsConn != nil {
@@ -112,7 +112,7 @@ func (p *WebSocketProxy) Close() {
 	})
 }
 
-func (p *WebSocketProxy) wsToNet(opts *WSProxyOptions) {
+func (p *WebSocketBridge) wsToNet(opts *WSProxyOptions) {
 	defer p.wg.Done()
 	wsConn := p.wsConn
 	backendConn := p.backendConn
@@ -155,7 +155,7 @@ func (p *WebSocketProxy) wsToNet(opts *WSProxyOptions) {
 	}
 }
 
-func (p *WebSocketProxy) netToWs(opts *WSProxyOptions) {
+func (p *WebSocketBridge) netToWs(opts *WSProxyOptions) {
 	defer p.wg.Done()
 	wsConn := p.wsConn
 	backendConn := p.backendConn

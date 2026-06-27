@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/jekymicro/jekymicro/pool"
+	"github.com/jekymicro/jekymicro/rank/internal/base"
 	rankmodel "github.com/jekymicro/jekymicro/rank/internal/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -100,6 +101,22 @@ func TestCloseAllRank(t *testing.T) {
 		return true
 	})
 	assert.Equal(t, 0, count)
+}
+
+func TestCloseAllRank_RemovesChannel(t *testing.T) {
+	// Ensure clean state.
+	CloseAllRank()
+
+	// Inject a fake channel so we have something to stop.
+	fakeCh := make(chan base.Message, 1)
+	rankMessageCh.Store("test-rank", fakeCh)
+
+	// Call CloseAllRank.
+	CloseAllRank()
+
+	// Verify the channel is removed from the map.
+	_, ok := rankMessageCh.Load("test-rank")
+	assert.False(t, ok, "expected test-rank to be removed from rankMessageCh")
 }
 
 func TestBatchQueryRank_ChannelError(t *testing.T) {
