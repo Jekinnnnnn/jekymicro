@@ -88,7 +88,11 @@ func InitAllRank(store Store) error {
 			continue
 		}
 
-		ch, err := module.Start(pr.RankID, pr.RankConfigID, nil, pr.DBSaveRank, nil)
+		saveCB := func(save rankmodel.DBSaveRank) error {
+			return store.Save(pr.RankID, save)
+		}
+
+		ch, err := module.Start(pr.RankID, pr.RankConfigID, nil, pr.DBSaveRank, saveCB)
 		if err != nil {
 			return err
 		}
@@ -107,12 +111,16 @@ func CloseAllRank() {
 		rankID := key.(string)
 
 		resp := make(chan interface{}, 1)
-		ch <- base.Message{Type: rankconst.MsgTypeStop, Response: resp}
 		select {
-		case <-resp:
-			zap.L().Info("CloseAllRank stopped rank", zap.String("rankID", rankID))
-		case <-time.After(5 * time.Second):
-			zap.L().Error("CloseAllRank timeout waiting for rank stop response", zap.String("rankID", rankID))
+		case ch <- base.Message{Type: rankconst.MsgTypeStop, Response: resp}:
+			select {
+			case <-resp:
+				zap.L().Info("CloseAllRank stopped rank", zap.String("rankID", rankID))
+			case <-time.After(5 * time.Second):
+				zap.L().Error("CloseAllRank timeout waiting for rank stop response", zap.String("rankID", rankID))
+			}
+		default:
+			zap.L().Error("CloseAllRank could not send stop to rank (channel full or no receiver)", zap.String("rankID", rankID))
 		}
 		rankMessageCh.Delete(key)
 		return true

@@ -46,6 +46,9 @@ func handleRankList(rank *LogicRank, iArgs interface{}) (interface{}, error) {
 	if req.To > int32(showCnt) {
 		req.To = int32(showCnt)
 	}
+	if req.From > req.To {
+		return rankmodel.RankListResp{Status: rank.status}, nil
+	}
 	resp := rankmodel.RankListResp{
 		Status: rank.status,
 	}

@@ -193,7 +193,13 @@ func mainLoop(rank *LogicRank) {
 				)
 			}
 			if msg.Response != nil {
-				msg.Response <- response
+				select {
+				case msg.Response <- response:
+				default:
+					zap.L().Warn("rank response dropped",
+						zap.String("rankID", rank.rankID),
+						zap.String("type", msg.Type))
+				}
 			}
 		case _, ok := <-rank.closeCh:
 			if !ok {
