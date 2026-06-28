@@ -2,6 +2,7 @@ package main
 
 import (
 	"flag"
+	"fmt"
 	"io"
 	"log"
 	"os"
@@ -16,13 +17,11 @@ import (
 
 func main() {
 	var rankJSONPath string
+	var rankDataPath string
 	flag.StringVar(&rankJSONPath, "rank-json", "./config/dev/rank.json", "path to rank.json config")
-	// Ensure flags are parsed before app.New, which also calls flag.Parse.
-	if !flag.Parsed() {
-		flag.Parse()
-	}
+	flag.StringVar(&rankDataPath, "rank-data", "./rank_data", "path to rank data directory")
 
-	st, err := rankstore.NewFileStore("./rank_data")
+	st, err := rankstore.NewFileStore(rankDataPath)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -37,8 +36,7 @@ func main() {
 		jekymicro.WithAfterStart(func() error {
 			// Manual load of rank.json because app.New does not auto-apply DataHandlers.
 			if _, err := os.Stat(rankJSONPath); os.IsNotExist(err) {
-				log.Printf("rank.json not found at %s, skipping manual load", rankJSONPath)
-				return nil
+				return fmt.Errorf("rank.json not found at %s: %w", rankJSONPath, err)
 			}
 			raw, err := os.ReadFile(rankJSONPath)
 			if err != nil {
@@ -47,7 +45,7 @@ func main() {
 			dm := data.GetDataManager()
 			handler, ok := dm.Get("rank.json")
 			if !ok {
-				return nil
+				return fmt.Errorf("rank.json data handler not registered")
 			}
 			validated, err := handler.Validate(raw)
 			if err != nil {
