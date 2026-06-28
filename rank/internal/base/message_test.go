@@ -94,8 +94,8 @@ func TestHandleRankListNotRunning(t *testing.T) {
 	rank.status = rankconst.StatusClosed
 	req := rankmodel.RankListReq{From: 1, To: 1}
 	resp, err := handleRankList(rank, req)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	if err == nil {
+		t.Fatalf("expected error when not running, got nil")
 	}
 	if resp != nil {
 		t.Errorf("expected nil response when not running, got %v", resp)

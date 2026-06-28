@@ -30,7 +30,7 @@ func newMessageHandlers() map[string]Handler {
 
 func handleRankList(rank *LogicRank, iArgs interface{}) (interface{}, error) {
 	if !isRunning(rank) {
-		return nil, nil
+		return nil, fmt.Errorf("rank %s is not running", rank.rankID)
 	}
 	req, ok := iArgs.(rankmodel.RankListReq)
 	if !ok {

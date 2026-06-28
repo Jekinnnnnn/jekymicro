@@ -112,7 +112,7 @@ func GetSaveDBRank(rank *LogicRank) rankmodel.DBSaveRank {
 // saveRank persists the rank state via the saveCallback if set.
 func saveRank(rank *LogicRank) {
 	dbRank := GetSaveDBRank(rank)
-	zap.L().Info("saveRank: persisting rank",
+	zap.L().Debug("saveRank: persisting rank",
 		zap.String("rankID", rank.rankID),
 		zap.Int("period", dbRank.Period),
 		zap.Int("listLen", len(dbRank.List)),
