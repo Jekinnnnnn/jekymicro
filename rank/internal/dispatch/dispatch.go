@@ -4,9 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-
 	"time"
 
+	rankconst "github.com/jekymicro/jekymicro/rank/internal/const"
 	"github.com/jekymicro/jekymicro/rank/internal/base"
 	rankmodel "github.com/jekymicro/jekymicro/rank/internal/model"
 	"go.uber.org/zap"
@@ -106,7 +106,7 @@ func CloseAllRank() {
 		rankID := key.(string)
 
 		resp := make(chan interface{}, 1)
-		ch <- base.Message{Type: "stop", Response: resp}
+		ch <- base.Message{Type: rankconst.MsgTypeStop, Response: resp}
 		select {
 		case <-resp:
 			zap.L().Info("CloseAllRank stopped rank", zap.String("rankID", rankID))
@@ -166,7 +166,7 @@ func BatchQueryRank(rankID, rankConfigID string, msgs []base.Message) ([][]byte,
 	}
 
 	resp := make(chan interface{}, 1)
-	ch <- base.Message{Type: "batch", Args: msgs, Response: resp}
+	ch <- base.Message{Type: rankconst.MsgTypeBatchQuery, Args: msgs, Response: resp}
 	raw := <-resp
 	if raw == nil {
 		return nil, fmt.Errorf("batch query rank=%s returned nil", rankID)

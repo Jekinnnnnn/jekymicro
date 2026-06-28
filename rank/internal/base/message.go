@@ -15,15 +15,15 @@ type Handler func(*LogicRank, interface{}) (interface{}, error)
 // newMessageHandlers returns the registry of message handlers.
 func newMessageHandlers() map[string]Handler {
 	return map[string]Handler{
-		string(rune(rankconst.QueryTypeRankList)):                  handleRankList,
-		string(rune(rankconst.QueryTypeGetMyRank)):                 handleGetMyRank,
-		string(rune(rankconst.QueryTypeStatus)):                    handleStatus,
-		string(rune(rankconst.QueryTypeAddScore)):                  handleAddScore,
-		string(rune(rankconst.QueryTypeSetScore)):                  handleSetScore,
-		string(rune(rankconst.QueryTypeSetScoreWhenHigher)):        handleSetScoreWhenHigher,
-		string(rune(rankconst.QueryTypeSetScoreWhenHigherWithTime)): handleSetScoreWithTimeWhenHigher,
-		string(rune(rankconst.QueryTypeBatchQuery)):                handleBatchQuery,
-		"stop": handleStop,
+		rankconst.MsgTypeRankList:                  handleRankList,
+		rankconst.MsgTypeGetMyRank:                 handleGetMyRank,
+		rankconst.MsgTypeStatus:                    handleStatus,
+		rankconst.MsgTypeAddScore:                  handleAddScore,
+		rankconst.MsgTypeSetScore:                  handleSetScore,
+		rankconst.MsgTypeSetScoreWhenHigher:        handleSetScoreWhenHigher,
+		rankconst.MsgTypeSetScoreWhenHigherWithTime: handleSetScoreWithTimeWhenHigher,
+		rankconst.MsgTypeBatchQuery:                handleBatchQuery,
+		rankconst.MsgTypeStop:                      handleStop,
 	}
 }
 

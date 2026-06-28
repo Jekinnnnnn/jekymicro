@@ -25,15 +25,15 @@ func applyTestRankConfig(t *testing.T) {
 func TestNewMessageHandlers(t *testing.T) {
 	handlers := newMessageHandlers()
 	expected := []string{
-		string(rune(rankconst.QueryTypeRankList)),
-		string(rune(rankconst.QueryTypeGetMyRank)),
-		string(rune(rankconst.QueryTypeStatus)),
-		string(rune(rankconst.QueryTypeAddScore)),
-		string(rune(rankconst.QueryTypeSetScore)),
-		string(rune(rankconst.QueryTypeSetScoreWhenHigher)),
-		string(rune(rankconst.QueryTypeSetScoreWhenHigherWithTime)),
-		string(rune(rankconst.QueryTypeBatchQuery)),
-		"stop",
+		rankconst.MsgTypeRankList,
+		rankconst.MsgTypeGetMyRank,
+		rankconst.MsgTypeStatus,
+		rankconst.MsgTypeAddScore,
+		rankconst.MsgTypeSetScore,
+		rankconst.MsgTypeSetScoreWhenHigher,
+		rankconst.MsgTypeSetScoreWhenHigherWithTime,
+		rankconst.MsgTypeBatchQuery,
+		rankconst.MsgTypeStop,
 	}
 	for _, key := range expected {
 		if _, ok := handlers[key]; !ok {
@@ -311,8 +311,8 @@ func TestHandleBatchQuery(t *testing.T) {
 	applyTestRankConfig(t)
 	rank := NewLogicRank("test-rank", "test-config", 1, nil)
 	queries := []Message{
-		{Type: string(rune(rankconst.QueryTypeStatus)), Args: nil},
-		{Type: string(rune(rankconst.QueryTypeRankList)), Args: rankmodel.RankListReq{From: 1, To: 1}},
+		{Type: rankconst.MsgTypeStatus, Args: nil},
+		{Type: rankconst.MsgTypeRankList, Args: rankmodel.RankListReq{From: 1, To: 1}},
 	}
 	resp, err := handleBatchQuery(rank, queries)
 	if err != nil {

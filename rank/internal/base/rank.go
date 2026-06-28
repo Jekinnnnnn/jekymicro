@@ -137,6 +137,8 @@ func beforeStop(rank *LogicRank) {
 
 // mainLoop is the core event loop for a LogicRank.
 func mainLoop(rank *LogicRank) {
+	handlers := newMessageHandlers()
+
 	ticker := time.NewTicker(RANK_TIMER_TICK)
 	defer func() {
 		if err := recover(); err != nil {
@@ -146,7 +148,7 @@ func mainLoop(rank *LogicRank) {
 				zap.String("stack", string(debug.Stack())),
 			)
 			beforeStop(rank)
-			// TODO(Task 8): disconnect from dispatch
+			// TODO: notify dispatch layer to remove this rankID from the map.
 		}
 		ticker.Stop()
 	}()
@@ -156,13 +158,29 @@ func mainLoop(rank *LogicRank) {
 		case <-ticker.C:
 			onTick(rank)
 		case msg := <-rank.rankCh:
-			// Message dispatch placeholder — handlers will be added in Task 10
 			zap.L().Debug("rank message received",
 				zap.String("rankID", rank.rankID),
 				zap.String("type", msg.Type),
 			)
+			var response interface{}
+			if handler, ok := handlers[msg.Type]; ok {
+				var err error
+				response, err = handler(rank, msg.Args)
+				if err != nil {
+					zap.L().Error("rank message handler error",
+						zap.String("rankID", rank.rankID),
+						zap.String("type", msg.Type),
+						zap.Error(err),
+					)
+				}
+			} else {
+				zap.L().Warn("rank message handler not found",
+					zap.String("rankID", rank.rankID),
+					zap.String("type", msg.Type),
+				)
+			}
 			if msg.Response != nil {
-				msg.Response <- nil
+				msg.Response <- response
 			}
 		case _, ok := <-rank.closeCh:
 			if !ok {
