@@ -11,7 +11,7 @@ import (
 func applyTestRankConfig(t *testing.T) {
 	t.Helper()
 	raw := []byte(`{
-		"test-config": {"rankCnt": 5, "showCnt": 3, "lowest": 1, "start": "2023-10-01 00:00:00", "stop": "2023-10-30 00:00:00"}
+		"test-config": {"rankCnt": 5, "showCnt": 3, "lowest": 1, "start": "2023-10-01 00:00:00", "stop": "2023-10-30 00:00:00", "args": {"start": "00:00:00", "end": "23:59:59"}}
 	}`)
 	id, ok := data.GetDataManager().Get("rank.json")
 	if !ok {

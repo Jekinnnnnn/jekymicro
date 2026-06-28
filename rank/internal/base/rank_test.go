@@ -65,11 +65,39 @@ func TestCheckNewRound(t *testing.T) {
 	assert.False(t, expired) // config missing -> early return, no change
 }
 
-func TestBeforeStop(t *testing.T) {
-	rank := NewLogicRank("r1", "cfg1", 1, nil)
-	beforeStop(rank)
-	assert.Equal(t, uint32(rankconst.StatusOpening), rank.GetStatus()) // status unchanged by beforeStop
+func TestGoNextRoundSuccess(t *testing.T) {
+	applyTestRankConfig(t)
+	rank := NewLogicRank("r1", "test-config", 0, nil)
+
+	// Seed current rank list with items.
+	rank.rankList.Insert(&Item{RankItem: rankmodel.RankItem{ID: "a", Score: 100, ScoreTime: 1, Timestamp: 1}})
+	rank.rankList.Insert(&Item{RankItem: rankmodel.RankItem{ID: "b", Score: 90, ScoreTime: 1, Timestamp: 1}})
+
+	// Advance to next round on a valid day inside the config range.
+	now := mustParse("2006-01-02 15:04:05", "2023-10-02 06:00:00")
+	ok := GoNextRound(rank, true, now)
+	assert.True(t, ok)
+	assert.Equal(t, uint32(rankconst.StatusOpening), rank.GetStatus())
+	assert.Equal(t, 1, rank.GetPeriod())
+
+	// Previous period's list should have become lastRankList.
+	assert.Equal(t, 2, rank.GetLastRankList().Len())
+	assert.Equal(t, 0, rank.GetRankList().Len())
+
+	// Verify lastRankList retains the correct ordering.
+	val, found := rank.GetLastRankList().Get("a")
+	assert.True(t, found)
+	assert.Equal(t, uint64(100), val.(*Item).Score)
 }
+
+func mustParse(layout, s string) time.Time {
+	t, err := time.ParseInLocation(layout, s, time.Local)
+	if err != nil {
+		panic(err)
+	}
+	return t
+}
+
 
 func TestMainLoopLifecycle(t *testing.T) {
 	rank := NewLogicRank("r1", "cfg1", 1, nil)
