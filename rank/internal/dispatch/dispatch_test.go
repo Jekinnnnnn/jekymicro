@@ -29,6 +29,10 @@ func (f *fakeStore) LoadAll() ([]PeriodRank, error) {
 	return f.ranks, nil
 }
 
+func (f *fakeStore) Save(rankID string, rank rankmodel.DBSaveRank) error {
+	return nil
+}
+
 func TestInitAllRank_NilStore(t *testing.T) {
 	err := InitAllRank(nil)
 	require.Error(t, err)

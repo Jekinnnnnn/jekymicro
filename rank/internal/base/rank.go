@@ -42,6 +42,8 @@ type LogicRank struct {
 	closeCh chan struct{}
 
 	extension IExtension
+
+	saveCallback func(rankmodel.DBSaveRank) error
 }
 
 // NewLogicRank creates a new LogicRank with the given parameters.
@@ -61,6 +63,11 @@ func NewLogicRank(rankID, rankConfigID string, period int, ext IExtension) *Logi
 		closeCh:      make(chan struct{}),
 		extension:    ext,
 	}
+}
+
+// SetSaveCallback sets the callback used to persist rank snapshots.
+func (r *LogicRank) SetSaveCallback(cb func(rankmodel.DBSaveRank) error) {
+	r.saveCallback = cb
 }
 
 // GetRankID returns the rank ID.
@@ -102,17 +109,23 @@ func GetSaveDBRank(rank *LogicRank) rankmodel.DBSaveRank {
 	return save
 }
 
-// saveRank persists the rank state. For now it logs and leaves a TODO for the actual store.
+// saveRank persists the rank state via the saveCallback if set.
 func saveRank(rank *LogicRank) {
 	dbRank := GetSaveDBRank(rank)
-	zap.L().Info("saveRank: would save rank",
+	zap.L().Info("saveRank: persisting rank",
 		zap.String("rankID", rank.rankID),
 		zap.Int("period", dbRank.Period),
 		zap.Int("listLen", len(dbRank.List)),
 		zap.Int("lastListLen", len(dbRank.LastList)),
 	)
-	// TODO(Task 8): invoke actual store callback here
-	_ = dbRank
+	if rank.saveCallback != nil {
+		if err := rank.saveCallback(dbRank); err != nil {
+			zap.L().Error("saveRank: callback failed",
+				zap.String("rankID", rank.rankID),
+				zap.Error(err),
+			)
+		}
+	}
 }
 
 // initRank initializes the rank in the backing store.
@@ -213,7 +226,7 @@ func isShowing(rank *LogicRank) bool {
 }
 
 // InitRank creates and initializes a new rank, then starts its mainLoop.
-func InitRank(rankID, rankConfigID string, ext IExtension) (chan Message, error) {
+func InitRank(rankID, rankConfigID string, ext IExtension, saveCB func(rankmodel.DBSaveRank) error) (chan Message, error) {
 	now := time.Now()
 	newPeriod, startTime, _, err := rankdata.GetRankPeriodTimeRangeWithNow(rankConfigID, now)
 	if err != nil {
@@ -225,6 +238,10 @@ func InitRank(rankID, rankConfigID string, ext IExtension) (chan Message, error)
 		rank.status = rankconst.StatusShowing
 	} else {
 		rank.status = rankconst.StatusOpening
+	}
+
+	if saveCB != nil {
+		rank.SetSaveCallback(saveCB)
 	}
 
 	if err := initRank(rank); err != nil {
@@ -245,13 +262,17 @@ func InitRank(rankID, rankConfigID string, ext IExtension) (chan Message, error)
 }
 
 // Start restores a rank from persisted state and starts its mainLoop.
-func Start(rankID, rankConfigID string, ext IExtension, dbRank rankmodel.DBSaveRank) (chan Message, error) {
+func Start(rankID, rankConfigID string, ext IExtension, dbRank rankmodel.DBSaveRank, saveCB func(rankmodel.DBSaveRank) error) (chan Message, error) {
 	rank := NewLogicRank(rankID, rankConfigID, dbRank.Period, ext)
 	for _, ri := range dbRank.List {
 		rank.rankList.Insert(&Item{RankItem: ri})
 	}
 	for _, ri := range dbRank.LastList {
 		rank.lastRankList.Insert(&Item{RankItem: ri})
+	}
+
+	if saveCB != nil {
+		rank.SetSaveCallback(saveCB)
 	}
 
 	expired := rank.extension.OnTick(rank, true)

@@ -13,6 +13,7 @@ import (
 	"github.com/jekymicro/jekymicro/rank/internal/dispatch"
 	rankmodel "github.com/jekymicro/jekymicro/rank/internal/model"
 	rankstore "github.com/jekymicro/jekymicro/rank/store"
+	"go.uber.org/zap"
 )
 
 // RankService implements the gRPC DB service handlers for rank queries.
@@ -66,8 +67,10 @@ func (s *RankService) AsyncQuery(ctx context.Context, req *db.QueryRequest, resp
 	}
 	return pool.Submit(func() {
 		if _, err := h(req.Args); err != nil {
-			// Fire-and-forget: errors are silently dropped.
-			_ = err
+			zap.L().Error("AsyncQuery handler error",
+				zap.Uint32("type", req.Type),
+				zap.Error(err),
+			)
 		}
 	})
 }
@@ -75,7 +78,11 @@ func (s *RankService) AsyncQuery(ctx context.Context, req *db.QueryRequest, resp
 // RegisterRankService registers the RankService onto a go-micro server.
 // The signature matches jekymicro's WithHandler registration contract.
 func RegisterRankService(srv interface{}, handler interface{}) error {
-	return srv.(server.Server).Handle(server.NewHandler(handler))
+	msrv, ok := srv.(server.Server)
+	if !ok {
+		return fmt.Errorf("RegisterRankService: expected server.Server, got %T", srv)
+	}
+	return msrv.Handle(server.NewHandler(handler))
 }
 
 // ---------------------------------------------------------------------------

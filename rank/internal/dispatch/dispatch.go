@@ -16,6 +16,7 @@ import (
 // persisted period ranks.  The full implementation lives in rank/store (Task 8).
 type Store interface {
 	LoadAll() ([]PeriodRank, error)
+	Save(rankID string, rank rankmodel.DBSaveRank) error
 }
 
 // PeriodRank represents a single persisted rank record returned by Store.
@@ -28,8 +29,8 @@ type PeriodRank struct {
 // IRank abstracts the creation / restoration of a rank instance.
 // In the base_rank MVP only rank type 0 (common user rank) is supported.
 type IRank interface {
-	InitRank(rankID, rankConfigID string) (chan base.Message, error)
-	Start(rankID, rankConfigID string, ext base.IExtension, dbRank rankmodel.DBSaveRank) (chan base.Message, error)
+	InitRank(rankID, rankConfigID string, saveCB func(rankmodel.DBSaveRank) error) (chan base.Message, error)
+	Start(rankID, rankConfigID string, ext base.IExtension, dbRank rankmodel.DBSaveRank, saveCB func(rankmodel.DBSaveRank) error) (chan base.Message, error)
 }
 
 var (
@@ -46,12 +47,12 @@ func init() {
 // baseRankModule is the IRank adapter for the built-in base rank.
 type baseRankModule struct{}
 
-func (baseRankModule) InitRank(rankID, rankConfigID string) (chan base.Message, error) {
-	return base.InitRank(rankID, rankConfigID, nil)
+func (baseRankModule) InitRank(rankID, rankConfigID string, saveCB func(rankmodel.DBSaveRank) error) (chan base.Message, error) {
+	return base.InitRank(rankID, rankConfigID, nil, saveCB)
 }
 
-func (baseRankModule) Start(rankID, rankConfigID string, ext base.IExtension, dbRank rankmodel.DBSaveRank) (chan base.Message, error) {
-	return base.Start(rankID, rankConfigID, ext, dbRank)
+func (baseRankModule) Start(rankID, rankConfigID string, ext base.IExtension, dbRank rankmodel.DBSaveRank, saveCB func(rankmodel.DBSaveRank) error) (chan base.Message, error) {
+	return base.Start(rankID, rankConfigID, ext, dbRank, saveCB)
 }
 
 // InitAllRank loads all period ranks from store, deduplicates by rankID,
@@ -87,7 +88,7 @@ func InitAllRank(store Store) error {
 			continue
 		}
 
-		ch, err := module.Start(pr.RankID, pr.RankConfigID, nil, pr.DBSaveRank)
+		ch, err := module.Start(pr.RankID, pr.RankConfigID, nil, pr.DBSaveRank, nil)
 		if err != nil {
 			return err
 		}
@@ -126,7 +127,7 @@ func DisConnectRank(rankID string) {
 
 // getRankMessageChannel returns the existing channel for rankID or lazily
 // creates one via the registered module (InitRank).
-func getRankMessageChannel(rankID, rankConfigID string) (chan base.Message, error) {
+func getRankMessageChannel(rankID, rankConfigID string, store Store) (chan base.Message, error) {
 	if ch, ok := rankMessageCh.Load(rankID); ok {
 		return ch.(chan base.Message), nil
 	}
@@ -136,7 +137,14 @@ func getRankMessageChannel(rankID, rankConfigID string) (chan base.Message, erro
 		return nil, errors.New("rank miss handler")
 	}
 
-	newCh, err := module.InitRank(rankID, rankConfigID)
+	var saveCB func(rankmodel.DBSaveRank) error
+	if store != nil {
+		saveCB = func(save rankmodel.DBSaveRank) error {
+			return store.Save(rankID, save)
+		}
+	}
+
+	newCh, err := module.InitRank(rankID, rankConfigID, saveCB)
 	if err != nil {
 		return nil, err
 	}
@@ -147,29 +155,38 @@ func getRankMessageChannel(rankID, rankConfigID string) (chan base.Message, erro
 // QueryRank sends a single typed message to the rank and waits for the
 // response.  The caller is responsible for type-asserting the result.
 func QueryRank(rankID, rankConfigID, msgType string, args interface{}) (interface{}, error) {
-	ch, err := getRankMessageChannel(rankID, rankConfigID)
+	ch, err := getRankMessageChannel(rankID, rankConfigID, nil)
 	if err != nil {
 		return nil, err
 	}
 
 	resp := make(chan interface{}, 1)
 	ch <- base.Message{Type: msgType, Args: args, Response: resp}
-	return <-resp, nil
+	select {
+	case res := <-resp:
+		return res, nil
+	case <-time.After(10 * time.Second):
+		return nil, fmt.Errorf("rank query timeout: %s", rankID)
+	}
 }
 
 // BatchQueryRank sends a batch of messages to the rank and waits for the
 // aggregated [][]byte response.
 func BatchQueryRank(rankID, rankConfigID string, msgs []base.Message) ([][]byte, error) {
-	ch, err := getRankMessageChannel(rankID, rankConfigID)
+	ch, err := getRankMessageChannel(rankID, rankConfigID, nil)
 	if err != nil {
 		return nil, err
 	}
 
 	resp := make(chan interface{}, 1)
 	ch <- base.Message{Type: rankconst.MsgTypeBatchQuery, Args: msgs, Response: resp}
-	raw := <-resp
-	if raw == nil {
-		return nil, fmt.Errorf("batch query rank=%s returned nil", rankID)
+	select {
+	case raw := <-resp:
+		if raw == nil {
+			return nil, fmt.Errorf("batch query rank=%s returned nil", rankID)
+		}
+		return raw.([][]byte), nil
+	case <-time.After(10 * time.Second):
+		return nil, fmt.Errorf("rank batch query timeout: %s", rankID)
 	}
-	return raw.([][]byte), nil
 }

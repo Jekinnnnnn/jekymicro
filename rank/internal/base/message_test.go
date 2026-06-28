@@ -43,6 +43,7 @@ func TestNewMessageHandlers(t *testing.T) {
 }
 
 func TestHandleRankList(t *testing.T) {
+	applyTestRankConfig(t)
 	rank := NewLogicRank("test-rank", "test-config", 1, nil)
 	// insert some items
 	rank.rankList.Insert(&Item{rankmodel.RankItem{ID: "a", Score: 100, ScoreTime: 1, Timestamp: 1}})
@@ -67,6 +68,7 @@ func TestHandleRankList(t *testing.T) {
 }
 
 func TestHandleRankListPreviousPeriod(t *testing.T) {
+	applyTestRankConfig(t)
 	rank := NewLogicRank("test-rank", "test-config", 1, nil)
 	rank.lastRankList.Insert(&Item{rankmodel.RankItem{ID: "x", Score: 50, ScoreTime: 1, Timestamp: 1}})
 

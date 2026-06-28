@@ -23,6 +23,7 @@ type RankConfig struct {
 	Start         string            `json:"start"`
 	Stop          string            `json:"stop"`
 	CycleInterval int64             `json:"cycleInterval"`
+	TimeType      int               `json:"timeType"`
 	Args          map[string]string `json:"args"`
 }
 
@@ -154,6 +155,15 @@ func GetRankLowestScore(rankID string) (uint32, error) {
 	return rankConfig.Lowest, nil
 }
 
+// GetRankShowCnt returns the ShowCnt for a given rank ID.
+func GetRankShowCnt(rankID string) (uint32, error) {
+	rankConfig, err := GetRankConfig(rankID)
+	if err != nil {
+		return nilConfig.ShowCnt, err
+	}
+	return rankConfig.ShowCnt, nil
+}
+
 // ---------------------------------------------------------------------------
 // Time-type registry (extensible)
 // ---------------------------------------------------------------------------
@@ -193,9 +203,13 @@ func GetRankPeriodTimeRangeWithNow(rankID string, now time.Time) (int, time.Time
 	if err != nil {
 		return -1, time.Time{}, time.Time{}, err
 	}
-	rankHandler, ok := rankTimeConfigHandlers[TimeTypeDaily] // default to daily for now
+	timeType := rankConfig.TimeType
+	if timeType == 0 {
+		timeType = TimeTypeDaily
+	}
+	rankHandler, ok := rankTimeConfigHandlers[timeType]
 	if !ok {
-		return -1, time.Time{}, time.Time{}, fmt.Errorf("rankID=%s has no time handler", rankID)
+		return -1, time.Time{}, time.Time{}, fmt.Errorf("rankID=%s has no time handler for timeType=%d", rankID, timeType)
 	}
 	return rankHandler.GetPeriodTimeRangeWithNow(rankConfig.Start, rankConfig.Stop, rankConfig.CycleInterval, now, rankConfig.Args)
 }
@@ -206,9 +220,13 @@ func GetRankPeriodTimeRange(rankID string, period int, now time.Time) (time.Time
 	if err != nil {
 		return time.Time{}, time.Time{}, err
 	}
-	rankHandler, ok := rankTimeConfigHandlers[TimeTypeDaily]
+	timeType := rankConfig.TimeType
+	if timeType == 0 {
+		timeType = TimeTypeDaily
+	}
+	rankHandler, ok := rankTimeConfigHandlers[timeType]
 	if !ok {
-		return time.Time{}, time.Time{}, fmt.Errorf("rankID=%s has no time handler", rankID)
+		return time.Time{}, time.Time{}, fmt.Errorf("rankID=%s has no time handler for timeType=%d", rankID, timeType)
 	}
 	return rankHandler.GetPeriodTimeRange(period, rankConfig.Start, rankConfig.Stop, rankConfig.CycleInterval, now, rankConfig.Args)
 }

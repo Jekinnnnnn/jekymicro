@@ -1,6 +1,7 @@
 package base
 
 import (
+	"fmt"
 	"time"
 
 	rankconst "github.com/jekymicro/jekymicro/rank/internal/const"
@@ -34,6 +35,16 @@ func handleRankList(rank *LogicRank, iArgs interface{}) (interface{}, error) {
 	req, ok := iArgs.(rankmodel.RankListReq)
 	if !ok {
 		return nil, nil
+	}
+	if req.From < 1 || req.To < req.From {
+		return rankmodel.RankListResp{Status: rank.status}, nil
+	}
+	showCnt, err := rankdata.GetRankShowCnt(rank.rankConfigID)
+	if err != nil {
+		return nil, err
+	}
+	if req.To > int32(showCnt) {
+		req.To = int32(showCnt)
 	}
 	resp := rankmodel.RankListResp{
 		Status: rank.status,
@@ -110,7 +121,7 @@ func handleAddScore(rank *LogicRank, iArgs interface{}) (interface{}, error) {
 	} else {
 		lowest, err := rankdata.GetRankLowestScore(rank.rankConfigID)
 		if err != nil {
-			return nil, nil
+			return nil, fmt.Errorf("rank config missing for %s: %w", rank.rankConfigID, err)
 		}
 		if lowest > uint32(req.Score) {
 			return nil, nil
@@ -136,7 +147,7 @@ func handleSetScore(rank *LogicRank, iArgs interface{}) (interface{}, error) {
 	}
 	lowest, err := rankdata.GetRankLowestScore(rank.rankConfigID)
 	if err != nil {
-		return nil, nil
+		return nil, fmt.Errorf("rank config missing for %s: %w", rank.rankConfigID, err)
 	}
 	if lowest > uint32(req.Score) {
 		return nil, nil
@@ -163,7 +174,7 @@ func handleSetScoreWhenHigher(rank *LogicRank, iArgs interface{}) (interface{}, 
 	}
 	lowest, err := rankdata.GetRankLowestScore(rank.rankConfigID)
 	if err != nil {
-		return nil, nil
+		return nil, fmt.Errorf("rank config missing for %s: %w", rank.rankConfigID, err)
 	}
 	if lowest > uint32(req.Score) {
 		return nil, nil
@@ -205,7 +216,7 @@ func handleSetScoreWithTimeWhenHigher(rank *LogicRank, iArgs interface{}) (inter
 	}
 	lowest, err := rankdata.GetRankLowestScore(rank.rankConfigID)
 	if err != nil {
-		return nil, nil
+		return nil, fmt.Errorf("rank config missing for %s: %w", rank.rankConfigID, err)
 	}
 	if lowest > uint32(req.Score) {
 		return nil, nil
