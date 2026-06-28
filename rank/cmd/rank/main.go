@@ -35,12 +35,10 @@ func main() {
 		jekymicro.WithHandler(rank.RegisterRankService, svc),
 		jekymicro.WithAfterStart(func() error {
 			// Manual load of rank.json because app.New does not auto-apply DataHandlers.
-			if _, err := os.Stat(rankJSONPath); os.IsNotExist(err) {
-				return fmt.Errorf("rank.json not found at %s: %w", rankJSONPath, err)
-			}
+			// TODO: migrate to framework-level DataLoader/DataHandlers auto-apply once available.
 			raw, err := os.ReadFile(rankJSONPath)
 			if err != nil {
-				return err
+				return fmt.Errorf("rank.json read failed at %s: %w", rankJSONPath, err)
 			}
 			dm := data.GetDataManager()
 			handler, ok := dm.Get("rank.json")
