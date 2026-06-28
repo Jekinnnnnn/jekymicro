@@ -121,9 +121,10 @@ func getSheet() map[string]RankConfig {
 	return cfg.source
 }
 
-// ---------------------------------------------------------------------------
-// Config helpers
-// ---------------------------------------------------------------------------
+// NewData returns the global RankData instance as data.IData.
+func NewData() data.IData {
+	return cfg
+}
 
 // GetRankConfig returns the configuration for a given rank ID.
 func GetRankConfig(rankID string) (RankConfig, error) {
