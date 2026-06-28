@@ -65,6 +65,23 @@ func TestCheckNewRound(t *testing.T) {
 	assert.False(t, expired) // config missing -> early return, no change
 }
 
+func TestBeforeStop(t *testing.T) {
+	rank := NewLogicRank("r1", "cfg1", 1, nil)
+	beforeStop(rank)
+
+	// Verify closeCh is closed by attempting a non-blocking receive.
+	select {
+	case <-rank.closeCh:
+		// ok
+	default:
+		t.Fatal("expected closeCh to be closed")
+	}
+
+	// After Release, the SortedSet pointers are still non-nil and valid.
+	assert.NotNil(t, rank.GetRankList())
+	assert.NotNil(t, rank.GetLastRankList())
+}
+
 func TestGoNextRoundSuccess(t *testing.T) {
 	applyTestRankConfig(t)
 	rank := NewLogicRank("r1", "test-config", 0, nil)
@@ -91,7 +108,7 @@ func TestGoNextRoundSuccess(t *testing.T) {
 }
 
 func mustParse(layout, s string) time.Time {
-	t, err := time.ParseInLocation(layout, s, time.Local)
+	t, err := time.ParseInLocation(layout, s, time.UTC)
 	if err != nil {
 		panic(err)
 	}
