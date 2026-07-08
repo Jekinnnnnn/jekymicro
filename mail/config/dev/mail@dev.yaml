@@ -1,0 +1,30 @@
+---
+BinName: "mail"
+Version: "1.0.0"
+GRPCListenAddr: ":9089"
+PPROFAddr: ":10104"
+Weight: "100"
+GRPCServerType: "grpc-mail-jekymicro"
+
+Log:
+  Level: "info"
+  FilePath: "./zaplog/"
+
+MongoDB:
+  URI: "mongodb://localhost:27017"
+  Database: "cattie"
+  Collection: "mail"
+  TimeoutSec: 3
+
+Cache:
+  UserCount: 1000
+  MailNum: 30
+
+Nacos:
+  mail:
+    Addr: ["127.0.0.1:8848"]
+    Group: "yaml"
+    NamespaceId: ""
+    DataId: "mail.yaml"
+
+Service: {}
