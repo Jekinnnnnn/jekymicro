@@ -57,6 +57,17 @@ func TestItemLessEqual(t *testing.T) {
 	}
 }
 
+func TestItemLessNonItem(t *testing.T) {
+	a := &Item{RankItem: rankmodel.RankItem{ID: "a", Score: 100, ScoreTime: 1.0, Timestamp: 1}}
+
+	if a.Less("not an item") {
+		t.Errorf("expected Less to return false for non-*Item value")
+	}
+	if a.Less(rankmodel.RankItem{ID: "b", Score: 200}) {
+		t.Errorf("expected Less to return false for value type RankItem")
+	}
+}
+
 func TestItemGetID(t *testing.T) {
 	item := &Item{RankItem: rankmodel.RankItem{ID: "item-1", Score: 50}}
 	if item.GetID() != "item-1" {

@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jekymicro/jekymicro/data"
@@ -33,12 +35,30 @@ var nilConfig = RankConfig{}
 // IData implementation
 // ---------------------------------------------------------------------------
 
-var cfg = &RankData{}
+var cfg atomic.Pointer[RankData]
 
 func init() {
-	cfg.source = map[string]RankConfig{}
-	cfg.backup = map[string]RankConfig{}
-	data.GetDataManager().Add("rank.json", cfg)
+	rd := NewRankData()
+	cfg.Store(rd)
+	data.GetDataManager().Add("rank.json", rd)
+}
+
+// NewRankData creates a fresh RankData instance with empty source/backup maps.
+func NewRankData() *RankData {
+	return &RankData{
+		source: map[string]RankConfig{},
+		backup: map[string]RankConfig{},
+	}
+}
+
+// SetRankData replaces the global RankData instance. Intended for tests.
+func SetRankData(rd *RankData) {
+	cfg.Store(rd)
+}
+
+// GetRankData returns the current global RankData instance.
+func GetRankData() *RankData {
+	return cfg.Load()
 }
 
 // RankData implements data.IData for rank.json hot-reload.
@@ -52,37 +72,10 @@ type RankData struct {
 
 // Validate checks that the JSON payload is well-formed and contains required fields.
 func (d *RankData) Validate(raw []byte) ([]byte, error) {
-	var template map[string]RankConfig
-	if err := json.Unmarshal(raw, &template); err != nil {
-		return nil, err
-	}
-	if len(template) == 0 {
-		return nil, errors.New("rank checkData: no RankConfig entries")
-	}
-
-	for id, info := range template {
-		if info.RankCnt == nilConfig.RankCnt {
-			return nil, fmt.Errorf("rankCheckData.id=%s miss rank cnt", id)
-		}
-		if info.ShowCnt == nilConfig.ShowCnt {
-			return nil, fmt.Errorf("rankCheckData.id=%s miss show cnt", id)
-		}
-		if info.Lowest == nilConfig.Lowest {
-			return nil, fmt.Errorf("rankCheckData.id=%s miss lowest score", id)
-		}
-		if info.Start == nilConfig.Start {
-			return nil, fmt.Errorf("rankCheckData.id=%s miss start time config", id)
-		}
-		if info.Stop == nilConfig.Stop {
-			return nil, fmt.Errorf("rankCheckData.id=%s miss stop time config", id)
-		}
-	}
-
-	normalized, err := json.Marshal(template)
+	_, normalized, err := validateRankData(raw)
 	if err != nil {
 		return nil, err
 	}
-
 	d.mu.Lock()
 	d.validByteData = normalized
 	d.mu.Unlock()
@@ -90,6 +83,7 @@ func (d *RankData) Validate(raw []byte) ([]byte, error) {
 }
 
 // Apply unmarshals the (already validated) payload into the active source map.
+// The caller is responsible for passing data that has already passed Validate.
 func (d *RankData) Apply(raw []byte) error {
 	var template map[string]RankConfig
 	if err := json.Unmarshal(raw, &template); err != nil {
@@ -100,6 +94,41 @@ func (d *RankData) Apply(raw []byte) error {
 	d.source = template
 	d.mu.Unlock()
 	return nil
+}
+
+// validateRankData parses and validates raw JSON without mutating RankData state.
+func validateRankData(raw []byte) (map[string]RankConfig, []byte, error) {
+	var template map[string]RankConfig
+	if err := json.Unmarshal(raw, &template); err != nil {
+		return nil, nil, err
+	}
+	if len(template) == 0 {
+		return nil, nil, errors.New("rank checkData: no RankConfig entries")
+	}
+
+	for id, info := range template {
+		if info.RankCnt == nilConfig.RankCnt {
+			return nil, nil, fmt.Errorf("rankCheckData.id=%s miss rank cnt", id)
+		}
+		if info.ShowCnt == nilConfig.ShowCnt {
+			return nil, nil, fmt.Errorf("rankCheckData.id=%s miss show cnt", id)
+		}
+		if info.Lowest == nilConfig.Lowest {
+			return nil, nil, fmt.Errorf("rankCheckData.id=%s miss lowest score", id)
+		}
+		if info.Start == nilConfig.Start {
+			return nil, nil, fmt.Errorf("rankCheckData.id=%s miss start time config", id)
+		}
+		if info.Stop == nilConfig.Stop {
+			return nil, nil, fmt.Errorf("rankCheckData.id=%s miss stop time config", id)
+		}
+	}
+
+	normalized, err := json.Marshal(template)
+	if err != nil {
+		return nil, nil, err
+	}
+	return template, normalized, nil
 }
 
 // Rollback restores the last backup.
@@ -117,14 +146,15 @@ func (d *RankData) GetValidByteData() []byte {
 }
 
 func getSheet() map[string]RankConfig {
-	cfg.mu.RLock()
-	defer cfg.mu.RUnlock()
-	return cfg.source
+	rd := cfg.Load()
+	rd.mu.RLock()
+	defer rd.mu.RUnlock()
+	return rd.source
 }
 
 // NewData returns the global RankData instance as data.IData.
 func NewData() data.IData {
-	return cfg
+	return cfg.Load()
 }
 
 // GetRankConfig returns the configuration for a given rank ID.
@@ -232,9 +262,16 @@ func GetRankPeriodTimeRange(rankID string, period int, now time.Time) (time.Time
 }
 
 // IsRankExpired reports whether the rank is currently outside any valid time range.
-func IsRankExpired(rankID string, now time.Time) bool {
+// It returns an error if the rank configuration or time range cannot be determined.
+func IsRankExpired(rankID string, now time.Time) (bool, error) {
 	_, _, _, err := GetRankPeriodTimeRangeWithNow(rankID, now)
-	return err != nil
+	if err == nil {
+		return false, nil
+	}
+	if errors.Is(err, ErrTimeRangeNotFound) {
+		return true, nil
+	}
+	return false, err
 }
 
 // ---------------------------------------------------------------------------
@@ -458,7 +495,8 @@ func (Weekly) GetPeriodTimeRangeWithNow(startStrTime, stopStrTime string, _ int6
 		return 0, time.Time{}, time.Time{}, ErrTimeRangeNotFound
 	}
 
-	period := int(weekStart.Sub(startTime).Hours()) / 24 / 7
+	// Round to avoid off-by-one when DST shifts the week boundary.
+	period := int(math.Round(weekStart.Sub(startTime).Hours() / 24 / 7))
 	return period, weekStart, weekStop, nil
 }
 

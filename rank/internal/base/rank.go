@@ -1,12 +1,15 @@
 package base
 
 import (
+	"errors"
 	"runtime/debug"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	sortedset "github.com/jekymicro/jekymicro/submodule/pkg/sortedset"
 
-	rankconst "github.com/jekymicro/jekymicro/rank/internal/const"
+	rankconst "github.com/jekymicro/jekymicro/rank/internal/rankconst"
 	rankmodel "github.com/jekymicro/jekymicro/rank/internal/model"
 	rankdata "github.com/jekymicro/jekymicro/rank/data"
 
@@ -15,10 +18,15 @@ import (
 )
 
 const (
-	RANK_TIMER_TICK = 1 * time.Second
-	RANK_SAVE_TICK  = 60
-	RANK_EXPIRE_DURATION = time.Second * time.Duration(86400*15)
+	defaultTimerTick         = 1 * time.Second
+	defaultSaveIntervalTicks = 60
+	defaultExpireDuration    = 15 * 24 * time.Hour
+	defaultRankChannelBuffer = 32
 )
+
+// ErrRankExpired is returned when a rank cannot be started because it is
+// outside its configured active time range.
+var ErrRankExpired = errors.New("rank: rank has expired")
 
 // Message is a generic message dispatched to the rank mainLoop.
 type Message struct {
@@ -31,15 +39,20 @@ type Message struct {
 type LogicRank struct {
 	rankID       string
 	rankConfigID string
-	period       int
-	status       uint32
-	saveTick     int
+	period       atomic.Int32
+	status       atomic.Uint32
+	saveTick     atomic.Int32
 
 	rankList     *sortedset.SortedSet
 	lastRankList *sortedset.SortedSet
 
 	rankCh  chan Message
 	closeCh chan struct{}
+
+	closeOnce sync.Once
+	wg        sync.WaitGroup
+
+	handlers map[string]Handler
 
 	extension IExtension
 
@@ -51,18 +64,20 @@ func NewLogicRank(rankID, rankConfigID string, period int, ext IExtension) *Logi
 	if ext == nil {
 		ext = DefaultExtension{}
 	}
-	return &LogicRank{
+	rank := &LogicRank{
 		rankID:       rankID,
 		rankConfigID: rankConfigID,
-		period:       period,
-		status:       rankconst.StatusOpening,
-		saveTick:     RANK_SAVE_TICK,
 		rankList:     sortedset.New(),
 		lastRankList: sortedset.New(),
-		rankCh:       make(chan Message, 32),
+		rankCh:       make(chan Message, defaultRankChannelBuffer),
 		closeCh:      make(chan struct{}),
+		handlers:     newMessageHandlers(),
 		extension:    ext,
 	}
+	rank.period.Store(int32(period))
+	rank.status.Store(rankconst.StatusOpening)
+	rank.saveTick.Store(defaultSaveIntervalTicks)
+	return rank
 }
 
 // SetSaveCallback sets the callback used to persist rank snapshots.
@@ -76,31 +91,51 @@ func (r *LogicRank) GetRankID() string { return r.rankID }
 // GetRankConfigID returns the rank config ID.
 func (r *LogicRank) GetRankConfigID() string { return r.rankConfigID }
 
-// GetRankList returns the current rank list.
-func (r *LogicRank) GetRankList() *sortedset.SortedSet { return r.rankList }
+// GetRankList returns a snapshot of the current rank list.
+func (r *LogicRank) GetRankList() []rankmodel.RankItem {
+	return copyRankItems(r.rankList)
+}
 
-// GetLastRankList returns the last period rank list.
-func (r *LogicRank) GetLastRankList() *sortedset.SortedSet { return r.lastRankList }
+// GetLastRankList returns a snapshot of the last period rank list.
+func (r *LogicRank) GetLastRankList() []rankmodel.RankItem {
+	return copyRankItems(r.lastRankList)
+}
+
+func copyRankItems(list *sortedset.SortedSet) []rankmodel.RankItem {
+	if list == nil {
+		return nil
+	}
+	items := make([]rankmodel.RankItem, 0, list.Len())
+	list.ForRange(1, list.Len(), func(_ int, value interface{}) {
+		items = append(items, value.(*Item).RankItem)
+	})
+	return items
+}
 
 // GetPeriod returns the current period.
-func (r *LogicRank) GetPeriod() int { return r.period }
+func (r *LogicRank) GetPeriod() int { return int(r.period.Load()) }
 
 // GetStatus returns the current status.
-func (r *LogicRank) GetStatus() uint32 { return r.status }
+func (r *LogicRank) GetStatus() uint32 { return r.status.Load() }
 
 // GetSaveDBRank builds a DBSaveRank snapshot from the current sortedsets.
 func GetSaveDBRank(rank *LogicRank) rankmodel.DBSaveRank {
-	save := rankmodel.DBSaveRank{Period: rank.period}
+	save := rankmodel.DBSaveRank{Period: int(rank.period.Load())}
 
-	list := make([]rankmodel.RankItem, 0, rank.rankList.Len())
-	rank.rankList.ForRange(1, rank.rankList.Len(), func(_ int, value interface{}) {
+	listLen := rank.rankList.Len()
+	lastListLen := rank.lastRankList.Len()
+	// One allocation backs both slices; capacity-limited slices prevent overlap.
+	backing := make([]rankmodel.RankItem, 0, listLen+lastListLen)
+	list := backing[:0:listLen]
+	lastList := backing[listLen:listLen : listLen+lastListLen]
+
+	rank.rankList.ForRange(1, listLen, func(_ int, value interface{}) {
 		item := value.(*Item)
 		list = append(list, item.RankItem)
 	})
 	save.List = list
 
-	lastList := make([]rankmodel.RankItem, 0, rank.lastRankList.Len())
-	rank.lastRankList.ForRange(1, rank.lastRankList.Len(), func(_ int, value interface{}) {
+	rank.lastRankList.ForRange(1, lastListLen, func(_ int, value interface{}) {
 		item := value.(*Item)
 		lastList = append(lastList, item.RankItem)
 	})
@@ -143,16 +178,24 @@ func initRank(rank *LogicRank) error {
 // beforeStop performs cleanup before the rank stops.
 func beforeStop(rank *LogicRank) {
 	saveRank(rank)
-	close(rank.closeCh)
+	rank.closeOnce.Do(func() {
+		close(rank.closeCh)
+	})
 	rank.rankList.Release()
 	rank.lastRankList.Release()
 }
 
+// Wait blocks until the rank's mainLoop has exited.
+func (r *LogicRank) Wait() {
+	r.wg.Wait()
+}
+
 // mainLoop is the core event loop for a LogicRank.
 func mainLoop(rank *LogicRank) {
-	handlers := newMessageHandlers()
+	rank.wg.Add(1)
+	defer rank.wg.Done()
 
-	ticker := time.NewTicker(RANK_TIMER_TICK)
+	ticker := time.NewTicker(defaultTimerTick)
 	defer func() {
 		if err := recover(); err != nil {
 			zap.L().Error("rank mainLoop panic",
@@ -176,7 +219,7 @@ func mainLoop(rank *LogicRank) {
 				zap.String("type", msg.Type),
 			)
 			var response interface{}
-			if handler, ok := handlers[msg.Type]; ok {
+			if handler, ok := rank.handlers[msg.Type]; ok {
 				var err error
 				response, err = handler(rank, msg.Args)
 				if err != nil {
@@ -212,10 +255,10 @@ func mainLoop(rank *LogicRank) {
 // onTick handles the per-tick logic.
 func onTick(rank *LogicRank) {
 	if isRunning(rank) {
-		rank.saveTick--
-		if rank.saveTick == 0 {
+		rank.saveTick.Add(-1)
+		if rank.saveTick.Load() == 0 {
 			saveRank(rank)
-			rank.saveTick = RANK_SAVE_TICK
+			rank.saveTick.Store(defaultSaveIntervalTicks)
 		}
 	}
 	_ = rank.extension.OnTick(rank, false)
@@ -223,12 +266,12 @@ func onTick(rank *LogicRank) {
 
 // isRunning reports whether the rank is currently open.
 func isRunning(rank *LogicRank) bool {
-	return rank.status == rankconst.StatusOpening
+	return rank.status.Load() == rankconst.StatusOpening
 }
 
 // isShowing reports whether the rank is in showing (pre-start) state.
 func isShowing(rank *LogicRank) bool {
-	return rank.status == rankconst.StatusShowing
+	return rank.status.Load() == rankconst.StatusShowing
 }
 
 // InitRank creates and initializes a new rank, then starts its mainLoop.
@@ -241,9 +284,9 @@ func InitRank(rankID, rankConfigID string, ext IExtension, saveCB func(rankmodel
 
 	rank := NewLogicRank(rankID, rankConfigID, newPeriod, ext)
 	if now.Before(startTime) {
-		rank.status = rankconst.StatusShowing
+		rank.status.Store(rankconst.StatusShowing)
 	} else {
-		rank.status = rankconst.StatusOpening
+		rank.status.Store(rankconst.StatusOpening)
 	}
 
 	if saveCB != nil {
@@ -262,7 +305,7 @@ func InitRank(rankID, rankConfigID string, ext IExtension, saveCB func(rankmodel
 	zap.L().Info("LogicRank InitRank ok",
 		zap.String("rankID", rank.rankID),
 		zap.String("rankConfigID", rank.rankConfigID),
-		zap.Int("period", rank.period),
+		zap.Int("period", int(rank.period.Load())),
 	)
 	return rank.rankCh, nil
 }
@@ -288,7 +331,7 @@ func Start(rankID, rankConfigID string, ext IExtension, dbRank rankmodel.DBSaveR
 		zap.Bool("expired", expired),
 	)
 	if expired {
-		return nil, nil
+		return nil, ErrRankExpired
 	}
 
 	if err := pool.Submit(func() {
@@ -304,7 +347,7 @@ func GoNextRound(rank *LogicRank, inStart bool, now time.Time) bool {
 	newPeriod, startTime, _, err := rankdata.GetRankPeriodTimeRangeWithNow(rank.rankConfigID, now)
 	if err != nil {
 		beforeStop(rank)
-		expireTime := RANK_EXPIRE_DURATION
+		expireTime := defaultExpireDuration
 		if rank.extension != nil {
 			expireTime = rank.extension.GetRankExpireTime()
 		}
@@ -313,7 +356,7 @@ func GoNextRound(rank *LogicRank, inStart bool, now time.Time) bool {
 		if !inStart {
 			// TODO(Task 8): disconnect from dispatch
 		}
-		rank.status = rankconst.StatusClosed
+		rank.status.Store(rankconst.StatusClosed)
 		zap.L().Info("rank.GoNextRound no next period, rank is CLOSED",
 			zap.String("rankID", rank.rankID),
 			zap.Bool("inStart", inStart),
@@ -321,12 +364,15 @@ func GoNextRound(rank *LogicRank, inStart bool, now time.Time) bool {
 		return false
 	}
 
-	rank.lastRankList.Release()
-	if rank.period == newPeriod-1 {
-		rank.lastRankList = rank.rankList
+	oldLast := rank.lastRankList
+	oldCurrent := rank.rankList
+	if rank.period.Load() == int32(newPeriod-1) {
+		rank.lastRankList = oldCurrent
 	} else {
 		rank.lastRankList = sortedset.New()
+		oldCurrent.Release()
 	}
+	oldLast.Release()
 	rank.rankList = sortedset.New()
 
 	if rank.extension != nil {
@@ -338,17 +384,17 @@ func GoNextRound(rank *LogicRank, inStart bool, now time.Time) bool {
 	saveRank(rank)
 	zap.L().Info("rank.GoNextRound",
 		zap.String("rankID", rank.rankID),
-		zap.Int("lastPeriod", rank.period),
+		zap.Int("lastPeriod", int(rank.period.Load())),
 		zap.Int("nextPeriod", newPeriod),
 	)
 
-	rank.period = newPeriod
+	rank.period.Store(int32(newPeriod))
 	if now.Before(startTime) {
-		rank.status = rankconst.StatusShowing
-		rank.saveTick = int(startTime.Sub(now) / RANK_TIMER_TICK)
+		rank.status.Store(rankconst.StatusShowing)
+		rank.saveTick.Store(int32(startTime.Sub(now) / defaultTimerTick))
 	} else {
-		rank.saveTick = RANK_SAVE_TICK
-		rank.status = rankconst.StatusOpening
+		rank.saveTick.Store(defaultSaveIntervalTicks)
+		rank.status.Store(rankconst.StatusOpening)
 	}
 	return true
 }
@@ -364,7 +410,7 @@ func CheckNewRound(rank *LogicRank, inStart bool) (expire bool, settleLog map[st
 		)
 		return
 	}
-	startTime, stopTime, err := rankdata.GetRankPeriodTimeRange(rank.rankConfigID, rank.period, now)
+	startTime, stopTime, err := rankdata.GetRankPeriodTimeRange(rank.rankConfigID, int(rank.period.Load()), now)
 	if err != nil {
 		zap.L().Error("rank.CheckNewRound GetRankPeriodTimeRange err",
 			zap.String("rankID", rank.rankID),
@@ -374,7 +420,15 @@ func CheckNewRound(rank *LogicRank, inStart bool) (expire bool, settleLog map[st
 	}
 
 	goSettle := false
-	if rankdata.IsRankExpired(rank.rankConfigID, now) {
+	expired, err := rankdata.IsRankExpired(rank.rankConfigID, now)
+	if err != nil {
+		zap.L().Error("rank.CheckNewRound IsRankExpired err",
+			zap.String("rankID", rank.rankID),
+			zap.Error(err),
+		)
+		return
+	}
+	if expired {
 		goSettle = true
 	}
 
@@ -386,7 +440,7 @@ func CheckNewRound(rank *LogicRank, inStart bool) (expire bool, settleLog map[st
 			expire = !GoNextRound(rank, inStart, now)
 			return
 		} else if now.Before(stopTime) {
-			rank.status = rankconst.StatusOpening
+			rank.status.Store(rankconst.StatusOpening)
 			return
 		}
 		expire = !GoNextRound(rank, inStart, now)

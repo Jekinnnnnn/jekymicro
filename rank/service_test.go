@@ -36,9 +36,7 @@ func TestRankServiceIntegration(t *testing.T) {
 	store, err := rankstore.NewFileStore(tmpDir)
 	require.NoError(t, err)
 	defer func() {
-		if c, ok := store.(interface{ Close() error }); ok {
-			_ = c.Close()
-		}
+		_ = store.Close()
 	}()
 
 	// 3. Bootstrap dispatch layer with the store.
@@ -54,7 +52,7 @@ func TestRankServiceIntegration(t *testing.T) {
 	srv.Init()
 
 	// 5. Register RankService.
-	rankSvc := NewRankService(store)
+	rankSvc := NewRankService()
 	require.NoError(t, RegisterRankService(srv.Server(), rankSvc))
 
 	// 6. Start server in background.

@@ -1,7 +1,6 @@
 package dispatch
 
 import (
-	"sync"
 	"testing"
 
 	"github.com/jekymicro/jekymicro/pool"
@@ -56,8 +55,10 @@ func TestInitAllRank_DuplicateRankID(t *testing.T) {
 	require.NoError(t, pool.Init(10))
 	defer pool.Release()
 
-	// Reset sync.Map for a clean test state.
-	rankMessageCh = sync.Map{}
+	// Reset map for a clean test state.
+	rankMu.Lock()
+	rankChMap = make(map[string]chan base.Message)
+	rankMu.Unlock()
 
 	store := &fakeStore{
 		ranks: []PeriodRank{
@@ -69,12 +70,16 @@ func TestInitAllRank_DuplicateRankID(t *testing.T) {
 	require.NoError(t, err)
 
 	// Only one channel should be stored.
-	count := 0
-	rankMessageCh.Range(func(_, _ interface{}) bool {
-		count++
-		return true
-	})
+	rankMu.RLock()
+	count := len(rankChMap)
+	rankMu.RUnlock()
 	assert.Equal(t, 1, count)
+}
+
+func rankCount() int {
+	rankMu.RLock()
+	defer rankMu.RUnlock()
+	return len(rankChMap)
 }
 
 func TestQueryRank_LazyInit(t *testing.T) {
@@ -99,28 +104,32 @@ func TestCloseAllRank(t *testing.T) {
 	CloseAllRank()
 
 	// After closing all, map should be empty.
-	count := 0
-	rankMessageCh.Range(func(_, _ interface{}) bool {
-		count++
-		return true
-	})
-	assert.Equal(t, 0, count)
+	assert.Equal(t, 0, rankCount())
 }
 
 func TestCloseAllRank_RemovesChannel(t *testing.T) {
 	// Ensure clean state.
 	CloseAllRank()
 
-	// Inject a fake channel so we have something to stop.
+	// Inject a fake channel with a consumer so the stop message is acknowledged.
 	fakeCh := make(chan base.Message, 1)
-	rankMessageCh.Store("test-rank", fakeCh)
+	rankMu.Lock()
+	rankChMap["test-rank"] = fakeCh
+	rankMu.Unlock()
+	go func() {
+		for msg := range fakeCh {
+			if msg.Response != nil {
+				msg.Response <- nil
+			}
+		}
+	}()
 
 	// Call CloseAllRank.
 	CloseAllRank()
 
 	// Verify the channel is removed from the map.
-	_, ok := rankMessageCh.Load("test-rank")
-	assert.False(t, ok, "expected test-rank to be removed from rankMessageCh")
+	_, ok := loadRankCh("test-rank")
+	assert.False(t, ok, "expected test-rank to be removed from rankChMap")
 }
 
 func TestBatchQueryRank_ChannelError(t *testing.T) {

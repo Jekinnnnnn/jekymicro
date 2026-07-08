@@ -334,22 +334,18 @@ func TestWeeklyGetPeriodTimeRange(t *testing.T) {
 
 func TestRankDataValidateAndApply(t *testing.T) {
 	// Reset global state for this test.
-	cfg.mu.Lock()
-	cfg.source = map[string]RankConfig{}
-	cfg.backup = map[string]RankConfig{}
-	cfg.validByteData = nil
-	cfg.mu.Unlock()
+	SetRankData(NewRankData())
 
 	good := []byte(`{
 		"1": {"rankCnt": 100, "showCnt": 50, "lowest": 10, "start": "2023-10-01 00:00:00", "stop": "2023-10-30 00:00:00"}
 	}`)
 
-	_, err := cfg.Validate(good)
+	_, err := GetRankData().Validate(good)
 	if err != nil {
 		t.Fatalf("Validate good data: unexpected error: %v", err)
 	}
 
-	if err := cfg.Apply(good); err != nil {
+	if err := GetRankData().Apply(good); err != nil {
 		t.Fatalf("Apply good data: unexpected error: %v", err)
 	}
 
@@ -367,30 +363,26 @@ func TestRankDataValidateAndApply(t *testing.T) {
 	bad := []byte(`{
 		"1": {"rankCnt": 0, "showCnt": 50, "lowest": 10, "start": "2023-10-01 00:00:00", "stop": "2023-10-30 00:00:00"}
 	}`)
-	_, err = cfg.Validate(bad)
+	_, err = GetRankData().Validate(bad)
 	if err == nil {
 		t.Fatal("Validate bad data: expected error, got none")
 	}
 }
 
 func TestRankDataRollback(t *testing.T) {
-	cfg.mu.Lock()
-	cfg.source = map[string]RankConfig{}
-	cfg.backup = map[string]RankConfig{}
-	cfg.validByteData = nil
-	cfg.mu.Unlock()
+	SetRankData(NewRankData())
 
 	first := []byte(`{
 		"1": {"rankCnt": 100, "showCnt": 50, "lowest": 10, "start": "2023-10-01 00:00:00", "stop": "2023-10-30 00:00:00"}
 	}`)
-	if err := cfg.Apply(first); err != nil {
+	if err := GetRankData().Apply(first); err != nil {
 		t.Fatalf("Apply first: %v", err)
 	}
 
 	second := []byte(`{
 		"1": {"rankCnt": 200, "showCnt": 50, "lowest": 10, "start": "2023-10-01 00:00:00", "stop": "2023-10-30 00:00:00"}
 	}`)
-	if err := cfg.Apply(second); err != nil {
+	if err := GetRankData().Apply(second); err != nil {
 		t.Fatalf("Apply second: %v", err)
 	}
 
@@ -399,7 +391,7 @@ func TestRankDataRollback(t *testing.T) {
 		t.Fatalf("before rollback RankCnt = %d, want 200", rc.RankCnt)
 	}
 
-	cfg.Rollback()
+	GetRankData().Rollback()
 	rc, _ = GetRankConfig("1")
 	if rc.RankCnt != 100 {
 		t.Fatalf("after rollback RankCnt = %d, want 100", rc.RankCnt)

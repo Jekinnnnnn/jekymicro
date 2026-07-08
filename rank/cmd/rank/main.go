@@ -3,7 +3,6 @@ package main
 import (
 	"flag"
 	"fmt"
-	"io"
 	"log"
 	"os"
 
@@ -26,7 +25,7 @@ func main() {
 		log.Fatal(err)
 	}
 
-	svc := rank.NewRankService(st)
+	svc := rank.NewRankService()
 
 	app, err := jekymicro.New("rank",
 		jekymicro.WithVersion("1.0.0"),
@@ -56,10 +55,7 @@ func main() {
 		}),
 		jekymicro.WithBeforeStop(func() error {
 			dispatch.CloseAllRank()
-			if closer, ok := st.(io.Closer); ok {
-				return closer.Close()
-			}
-			return nil
+			return st.Close()
 		}),
 	)
 	if err != nil {

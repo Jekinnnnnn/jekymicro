@@ -13,6 +13,7 @@ func TestFileStore_SaveAndLoad(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer s.Close()
 
 	rank := rankmodel.DBSaveRank{
 		Period: 1,
@@ -48,6 +49,7 @@ func TestFileStore_LoadAll(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer s.Close()
 
 	rank1 := rankmodel.DBSaveRank{Period: 1, List: []rankmodel.RankItem{{ID: "u1", Score: 100}}}
 	rank2 := rankmodel.DBSaveRank{Period: 2, List: []rankmodel.RankItem{{ID: "u2", Score: 200}}}
@@ -90,6 +92,7 @@ func TestFileStore_LoadNotFound(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer s.Close()
 
 	_, err = s.Load("nonexistent")
 	if err == nil {
@@ -104,6 +107,7 @@ func TestFileStore_LoadAllEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer s.Close()
 
 	all, err := s.LoadAll()
 	if err != nil {
@@ -129,7 +133,7 @@ func TestFileStore_Persistence(t *testing.T) {
 	}
 
 	// Close to flush async writes
-	if err := s1.(*fileStore).Close(); err != nil {
+	if err := s1.Close(); err != nil {
 		t.Fatal(err)
 	}
 

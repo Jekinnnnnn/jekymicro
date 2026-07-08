@@ -19,6 +19,7 @@ type Store interface {
 	LoadAll() ([]dispatch.PeriodRank, error)
 	Load(rankID string) (rankmodel.DBSaveRank, error)
 	Save(rankID string, rank rankmodel.DBSaveRank) error
+	Close() error
 }
 
 type fileStore struct {
@@ -102,13 +103,14 @@ func (s *fileStore) Load(rankID string) (rankmodel.DBSaveRank, error) {
 // LoadAll returns every persisted rank record with the "rank:" prefix.
 func (s *fileStore) LoadAll() ([]dispatch.PeriodRank, error) {
 	s.mu.RLock()
+	defer s.mu.RUnlock()
+
 	keys := make([]string, 0, len(s.keys))
 	for key := range s.keys {
 		if strings.HasPrefix(key, "rank:") {
 			keys = append(keys, key)
 		}
 	}
-	s.mu.RUnlock()
 
 	sort.Strings(keys)
 

@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	rankconst "github.com/jekymicro/jekymicro/rank/internal/const"
+	rankconst "github.com/jekymicro/jekymicro/rank/internal/rankconst"
 	"github.com/jekymicro/jekymicro/rank/internal/base"
 	rankmodel "github.com/jekymicro/jekymicro/rank/internal/model"
 	"go.uber.org/zap"
@@ -34,8 +34,11 @@ type IRank interface {
 }
 
 var (
-	rankMessageCh sync.Map // rankID -> chan base.Message
-	rankModule    = map[int]IRank{}
+	rankMu    sync.RWMutex
+	rankChMap = make(map[string]chan base.Message)
+
+	rankModule = map[int]IRank{}
+	rankStore  Store // set during InitAllRank and used for lazy rank creation
 )
 
 func init() {
@@ -55,12 +58,18 @@ func (baseRankModule) Start(rankID, rankConfigID string, ext base.IExtension, db
 	return base.Start(rankID, rankConfigID, ext, dbRank, saveCB)
 }
 
+const (
+	rankStopTimeout  = 5 * time.Second
+	rankQueryTimeout = 10 * time.Second
+)
+
 // InitAllRank loads all period ranks from store, deduplicates by rankID,
 // and starts each rank via its registered module.
 func InitAllRank(store Store) error {
 	if store == nil {
 		return errors.New("store is nil")
 	}
+	rankStore = store
 
 	list, err := store.LoadAll()
 	if err != nil {
@@ -83,8 +92,8 @@ func InitAllRank(store Store) error {
 			continue
 		}
 
-		if _, exists := rankMessageCh.Load(pr.RankID); exists {
-			zap.L().Warn("InitAllRank rankID already exists in rankMessageCh, skipping", zap.String("rankID", pr.RankID))
+		if _, exists := loadRankCh(pr.RankID); exists {
+			zap.L().Warn("InitAllRank rankID already exists in rankChMap, skipping", zap.String("rankID", pr.RankID))
 			continue
 		}
 
@@ -94,10 +103,17 @@ func InitAllRank(store Store) error {
 
 		ch, err := module.Start(pr.RankID, pr.RankConfigID, nil, pr.DBSaveRank, saveCB)
 		if err != nil {
+			if errors.Is(err, base.ErrRankExpired) {
+				zap.L().Info("InitAllRank rank expired, skipping",
+					zap.String("rankID", pr.RankID),
+					zap.String("rankConfigID", pr.RankConfigID),
+				)
+				continue
+			}
 			return err
 		}
 		if ch != nil {
-			rankMessageCh.Store(pr.RankID, ch)
+			storeRankCh(pr.RankID, ch)
 		}
 	}
 	return nil
@@ -106,38 +122,73 @@ func InitAllRank(store Store) error {
 // CloseAllRank sends a stop message to every running rank and waits for
 // acknowledgement, then removes the entry from the map.
 func CloseAllRank() {
-	rankMessageCh.Range(func(key, value interface{}) bool {
-		ch := value.(chan base.Message)
-		rankID := key.(string)
+	// Snapshot the map under the read lock so we can send messages without
+	// holding the lock (the rank handler may re-enter the dispatch layer).
+	rankMu.RLock()
+	snapshot := make(map[string]chan base.Message, len(rankChMap))
+	for rankID, ch := range rankChMap {
+		snapshot[rankID] = ch
+	}
+	rankMu.RUnlock()
 
+	for rankID, ch := range snapshot {
 		resp := make(chan interface{}, 1)
 		select {
 		case ch <- base.Message{Type: rankconst.MsgTypeStop, Response: resp}:
 			select {
 			case <-resp:
 				zap.L().Info("CloseAllRank stopped rank", zap.String("rankID", rankID))
-			case <-time.After(5 * time.Second):
+			case <-time.After(rankStopTimeout):
 				zap.L().Error("CloseAllRank timeout waiting for rank stop response", zap.String("rankID", rankID))
 			}
 		default:
 			zap.L().Error("CloseAllRank could not send stop to rank (channel full or no receiver)", zap.String("rankID", rankID))
 		}
-		rankMessageCh.Delete(key)
-		return true
-	})
+		deleteRankCh(rankID)
+	}
+}
+
+// loadRankCh returns the channel for rankID and whether it exists.
+func loadRankCh(rankID string) (chan base.Message, bool) {
+	rankMu.RLock()
+	defer rankMu.RUnlock()
+	ch, ok := rankChMap[rankID]
+	return ch, ok
+}
+
+// storeRankCh stores a channel for rankID.
+func storeRankCh(rankID string, ch chan base.Message) {
+	rankMu.Lock()
+	defer rankMu.Unlock()
+	rankChMap[rankID] = ch
+}
+
+// deleteRankCh removes a channel for rankID.
+func deleteRankCh(rankID string) {
+	rankMu.Lock()
+	defer rankMu.Unlock()
+	delete(rankChMap, rankID)
 }
 
 // DisConnectRank removes a rank's message channel from the dispatch map.
 // Typically called when a rank has expired or been explicitly closed.
 func DisConnectRank(rankID string) {
-	rankMessageCh.Delete(rankID)
+	deleteRankCh(rankID)
 }
 
 // getRankMessageChannel returns the existing channel for rankID or lazily
 // creates one via the registered module (InitRank).
 func getRankMessageChannel(rankID, rankConfigID string, store Store) (chan base.Message, error) {
-	if ch, ok := rankMessageCh.Load(rankID); ok {
-		return ch.(chan base.Message), nil
+	if ch, ok := loadRankCh(rankID); ok {
+		return ch, nil
+	}
+
+	rankMu.Lock()
+	defer rankMu.Unlock()
+
+	// double-check after acquiring lock
+	if ch, ok := rankChMap[rankID]; ok {
+		return ch, nil
 	}
 
 	module, ok := rankModule[0]
@@ -156,14 +207,14 @@ func getRankMessageChannel(rankID, rankConfigID string, store Store) (chan base.
 	if err != nil {
 		return nil, err
 	}
-	rankMessageCh.Store(rankID, newCh)
+	rankChMap[rankID] = newCh
 	return newCh, nil
 }
 
 // QueryRank sends a single typed message to the rank and waits for the
 // response.  The caller is responsible for type-asserting the result.
 func QueryRank(rankID, rankConfigID, msgType string, args interface{}) (interface{}, error) {
-	ch, err := getRankMessageChannel(rankID, rankConfigID, nil)
+	ch, err := getRankMessageChannel(rankID, rankConfigID, rankStore)
 	if err != nil {
 		return nil, err
 	}
@@ -173,7 +224,7 @@ func QueryRank(rankID, rankConfigID, msgType string, args interface{}) (interfac
 	select {
 	case res := <-resp:
 		return res, nil
-	case <-time.After(10 * time.Second):
+	case <-time.After(rankQueryTimeout):
 		return nil, fmt.Errorf("rank query timeout: %s", rankID)
 	}
 }
@@ -181,7 +232,7 @@ func QueryRank(rankID, rankConfigID, msgType string, args interface{}) (interfac
 // BatchQueryRank sends a batch of messages to the rank and waits for the
 // aggregated [][]byte response.
 func BatchQueryRank(rankID, rankConfigID string, msgs []base.Message) ([][]byte, error) {
-	ch, err := getRankMessageChannel(rankID, rankConfigID, nil)
+	ch, err := getRankMessageChannel(rankID, rankConfigID, rankStore)
 	if err != nil {
 		return nil, err
 	}
@@ -194,7 +245,7 @@ func BatchQueryRank(rankID, rankConfigID string, msgs []base.Message) ([][]byte,
 			return nil, fmt.Errorf("batch query rank=%s returned nil", rankID)
 		}
 		return raw.([][]byte), nil
-	case <-time.After(10 * time.Second):
+	case <-time.After(rankQueryTimeout):
 		return nil, fmt.Errorf("rank batch query timeout: %s", rankID)
 	}
 }

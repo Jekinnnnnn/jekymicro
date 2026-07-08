@@ -4,7 +4,7 @@ import (
 	"testing"
 
 	"github.com/jekymicro/jekymicro/data"
-	rankconst "github.com/jekymicro/jekymicro/rank/internal/const"
+	rankconst "github.com/jekymicro/jekymicro/rank/internal/rankconst"
 	rankmodel "github.com/jekymicro/jekymicro/rank/internal/model"
 )
 
@@ -91,7 +91,7 @@ func TestHandleRankListPreviousPeriod(t *testing.T) {
 
 func TestHandleRankListNotRunning(t *testing.T) {
 	rank := NewLogicRank("test-rank", "test-config", 1, nil)
-	rank.status = rankconst.StatusClosed
+	rank.status.Store(rankconst.StatusClosed)
 	req := rankmodel.RankListReq{From: 1, To: 1}
 	resp, err := handleRankList(rank, req)
 	if err == nil {
@@ -150,7 +150,7 @@ func TestHandleStatus(t *testing.T) {
 
 func TestHandleStatusClosed(t *testing.T) {
 	rank := NewLogicRank("test-rank", "test-config", 1, nil)
-	rank.status = rankconst.StatusClosed
+	rank.status.Store(rankconst.StatusClosed)
 	resp, err := handleStatus(rank, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -184,8 +184,8 @@ func TestHandleAddScore(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	scoreResp2 := resp2.(rankmodel.ScoreResp)
-	if scoreResp2.Score != 50 {
-		t.Errorf("expected returned score 50, got %d", scoreResp2.Score)
+	if scoreResp2.Score != 150 {
+		t.Errorf("expected returned total score 150, got %d", scoreResp2.Score)
 	}
 	// total score should be 150
 	val, ok := rank.rankList.Get("p1")

@@ -3,9 +3,17 @@ package rankcodec
 import (
 	"bytes"
 	"encoding/gob"
+	"io"
+	"sync"
 
 	"github.com/jekymicro/jekymicro/rank/internal/model"
 )
+
+const maxDecodeSize = 8 << 20 // 8 MiB
+
+var marshalBufferPool = sync.Pool{
+	New: func() interface{} { return new(bytes.Buffer) },
+}
 
 func init() {
 	gob.Register(rankmodel.RankItem{})
@@ -20,14 +28,17 @@ func init() {
 }
 
 func Marshal(v interface{}) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := gob.NewEncoder(&buf)
+	buf := marshalBufferPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer marshalBufferPool.Put(buf)
+	enc := gob.NewEncoder(buf)
 	if err := enc.Encode(v); err != nil {
 		return nil, err
 	}
-	return buf.Bytes(), nil
+	return append([]byte(nil), buf.Bytes()...), nil
 }
 
 func Unmarshal(data []byte, v interface{}) error {
-	return gob.NewDecoder(bytes.NewReader(data)).Decode(v)
+	r := io.LimitReader(bytes.NewReader(data), maxDecodeSize)
+	return gob.NewDecoder(r).Decode(v)
 }

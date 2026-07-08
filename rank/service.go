@@ -2,6 +2,7 @@ package rank
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/asim/go-micro/v3/client"
@@ -9,26 +10,35 @@ import (
 	"github.com/jekymicro/jekymicro/db"
 	"github.com/jekymicro/jekymicro/pool"
 	rankcodec "github.com/jekymicro/jekymicro/rank/internal/codec"
-	rankconst "github.com/jekymicro/jekymicro/rank/internal/const"
+	rankconst "github.com/jekymicro/jekymicro/rank/internal/rankconst"
 	"github.com/jekymicro/jekymicro/rank/internal/dispatch"
 	rankmodel "github.com/jekymicro/jekymicro/rank/internal/model"
-	rankstore "github.com/jekymicro/jekymicro/rank/store"
 	"go.uber.org/zap"
 )
 
+// ErrUnknownQueryType is returned when a query type has no registered handler.
+var ErrUnknownQueryType = errors.New("rank: unknown query type")
+
 // RankService implements the gRPC DB service handlers for rank queries.
 type RankService struct {
-	store    rankstore.Store
-	handlers map[uint32]func([]byte) ([]byte, error)
+	asyncErrorHandler func(context.Context, *db.QueryRequest, error)
+	handlers          map[uint32]func([]byte) ([]byte, error)
 }
 
 // ServiceOption configures a RankService.
 type ServiceOption func(*RankService)
 
-// NewRankService creates a RankService with the given store and options.
-func NewRankService(s rankstore.Store, opts ...ServiceOption) *RankService {
+// WithAsyncErrorHandler sets a callback that receives errors from async handlers.
+// The callback is invoked on the goroutine pool worker, not the caller goroutine.
+func WithAsyncErrorHandler(h func(context.Context, *db.QueryRequest, error)) ServiceOption {
+	return func(s *RankService) {
+		s.asyncErrorHandler = h
+	}
+}
+
+// NewRankService creates a RankService with the given options.
+func NewRankService(opts ...ServiceOption) *RankService {
 	svc := &RankService{
-		store:    s,
 		handlers: make(map[uint32]func([]byte) ([]byte, error)),
 	}
 	for _, opt := range opts {
@@ -52,7 +62,7 @@ func (s *RankService) initHandlers() {
 func (s *RankService) BlockQuery(ctx context.Context, req *db.QueryRequest, resp *db.QueryResponse) error {
 	h, ok := s.handlers[req.Type]
 	if !ok {
-		return fmt.Errorf("unknown query type %d", req.Type)
+		return fmt.Errorf("%w: %d", ErrUnknownQueryType, req.Type)
 	}
 	result, err := h(req.Args)
 	resp.Result = result
@@ -60,10 +70,13 @@ func (s *RankService) BlockQuery(ctx context.Context, req *db.QueryRequest, resp
 }
 
 // AsyncQuery executes an asynchronous rank query via the global goroutine pool.
+// It returns an error only if the task cannot be submitted to the pool. Handler
+// errors are logged; if WithAsyncErrorHandler was configured, the callback is
+// invoked with the error and the original request.
 func (s *RankService) AsyncQuery(ctx context.Context, req *db.QueryRequest, resp *db.NilResponse) error {
 	h, ok := s.handlers[req.Type]
 	if !ok {
-		return fmt.Errorf("unknown query type %d", req.Type)
+		return fmt.Errorf("%w: %d", ErrUnknownQueryType, req.Type)
 	}
 	return pool.Submit(func() {
 		if _, err := h(req.Args); err != nil {
@@ -71,6 +84,9 @@ func (s *RankService) AsyncQuery(ctx context.Context, req *db.QueryRequest, resp
 				zap.Uint32("type", req.Type),
 				zap.Error(err),
 			)
+			if s.asyncErrorHandler != nil {
+				s.asyncErrorHandler(ctx, req, err)
+			}
 		}
 	})
 }
@@ -122,7 +138,7 @@ func (s *RankService) handleGetMyRank(args []byte) ([]byte, error) {
 }
 
 func (s *RankService) handleStatus(args []byte) ([]byte, error) {
-	var req rankmodel.GetMyRankReq
+	var req rankmodel.StatusReq
 	if err := rankcodec.Unmarshal(args, &req); err != nil {
 		return nil, err
 	}
@@ -266,7 +282,7 @@ func (c *RankClient) GetMyRank(ctx context.Context, req rankmodel.GetMyRankReq, 
 }
 
 // Status queries the rank status.
-func (c *RankClient) Status(ctx context.Context, req rankmodel.GetMyRankReq, opts ...client.CallOption) (*rankmodel.StatusResp, error) {
+func (c *RankClient) Status(ctx context.Context, req rankmodel.StatusReq, opts ...client.CallOption) (*rankmodel.StatusResp, error) {
 	args, err := rankcodec.Marshal(req)
 	if err != nil {
 		return nil, err

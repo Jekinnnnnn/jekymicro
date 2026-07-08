@@ -1,14 +1,18 @@
 package base
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
-	rankconst "github.com/jekymicro/jekymicro/rank/internal/const"
+	rankconst "github.com/jekymicro/jekymicro/rank/internal/rankconst"
 	rankcodec "github.com/jekymicro/jekymicro/rank/internal/codec"
 	rankmodel "github.com/jekymicro/jekymicro/rank/internal/model"
 	rankdata "github.com/jekymicro/jekymicro/rank/data"
 )
+
+// ErrUnsupportedRequest is returned when a handler receives an unexpected request type.
+var ErrUnsupportedRequest = errors.New("rank: unsupported request type")
 
 // Handler is a function that handles a rank message.
 type Handler func(*LogicRank, interface{}) (interface{}, error)
@@ -34,10 +38,10 @@ func handleRankList(rank *LogicRank, iArgs interface{}) (interface{}, error) {
 	}
 	req, ok := iArgs.(rankmodel.RankListReq)
 	if !ok {
-		return nil, nil
+		return nil, fmt.Errorf("%w: got %T", ErrUnsupportedRequest, iArgs)
 	}
 	if req.From < 1 || req.To < req.From {
-		return rankmodel.RankListResp{Status: rank.status}, nil
+		return rankmodel.RankListResp{Status: rank.status.Load()}, nil
 	}
 	showCnt, err := rankdata.GetRankShowCnt(rank.rankConfigID)
 	if err != nil {
@@ -47,10 +51,10 @@ func handleRankList(rank *LogicRank, iArgs interface{}) (interface{}, error) {
 		req.To = int32(showCnt)
 	}
 	if req.From > req.To {
-		return rankmodel.RankListResp{Status: rank.status}, nil
+		return rankmodel.RankListResp{Status: rank.status.Load()}, nil
 	}
 	resp := rankmodel.RankListResp{
-		Status: rank.status,
+		Status: rank.status.Load(),
 	}
 	items := make([]rankmodel.RankItem, 0)
 	loopFunc := func(valueRank int, value interface{}) {
@@ -65,12 +69,12 @@ func handleRankList(rank *LogicRank, iArgs interface{}) (interface{}, error) {
 	if req.Period == -1 {
 		resp.Status = rankconst.StatusShowing
 		rank.lastRankList.ForRange(int(req.From), int(req.To-req.From+1), loopFunc)
-		resp.Period = uint32(rank.period)
+		resp.Period = uint32(rank.period.Load())
 		resp.LeftTime = 0
 	} else {
 		rank.rankList.ForRange(int(req.From), int(req.To-req.From+1), loopFunc)
-		resp.Period = uint32(rank.period) + 1
-		resp.LeftTime = calcRoundPeriodLeftTime(rank.rankConfigID, rank.period, time.Now())
+		resp.Period = uint32(rank.period.Load()) + 1
+		resp.LeftTime = calcRoundPeriodLeftTime(rank.rankConfigID, int(rank.period.Load()), time.Now())
 	}
 	resp.Items = items
 	return resp, nil
@@ -82,7 +86,7 @@ func handleGetMyRank(rank *LogicRank, iArgs interface{}) (interface{}, error) {
 	}
 	req, ok := iArgs.(rankmodel.GetMyRankReq)
 	if !ok {
-		return nil, nil
+		return nil, fmt.Errorf("%w: got %T", ErrUnsupportedRequest, iArgs)
 	}
 	value, ok := rank.rankList.Get(req.ID)
 	resp := rankmodel.GetMyRankResp{}
@@ -100,9 +104,9 @@ func handleStatus(rank *LogicRank, _ interface{}) (interface{}, error) {
 		resp.Status = rankconst.StatusClosed
 		return resp, nil
 	}
-	resp.Status = rank.status
-	resp.LeftTime = calcRoundPeriodLeftTime(rank.rankConfigID, rank.period, time.Now())
-	resp.Period = uint32(rank.period) + 1
+	resp.Status = rank.status.Load()
+	resp.LeftTime = calcRoundPeriodLeftTime(rank.rankConfigID, int(rank.period.Load()), time.Now())
+	resp.Period = uint32(rank.period.Load()) + 1
 	return resp, nil
 }
 
@@ -113,7 +117,7 @@ func handleAddScore(rank *LogicRank, iArgs interface{}) (interface{}, error) {
 	}
 	req, ok := iArgs.(rankmodel.ScoreReq)
 	if !ok {
-		return nil, nil
+		return nil, fmt.Errorf("%w: got %T", ErrUnsupportedRequest, iArgs)
 	}
 	resp := rankmodel.ScoreResp{}
 	value, ok := rank.rankList.Get(req.ID)
@@ -134,7 +138,7 @@ func handleAddScore(rank *LogicRank, iArgs interface{}) (interface{}, error) {
 	item.Timestamp = now
 	insertRank := rank.rankList.Insert(item)
 	resp.Rank = uint32(insertRank)
-	resp.Score = req.Score
+	resp.Score = item.Score
 	checkRankCnt(rank)
 	return resp, nil
 }
@@ -146,7 +150,7 @@ func handleSetScore(rank *LogicRank, iArgs interface{}) (interface{}, error) {
 	}
 	req, ok := iArgs.(rankmodel.ScoreReq)
 	if !ok {
-		return nil, nil
+		return nil, fmt.Errorf("%w: got %T", ErrUnsupportedRequest, iArgs)
 	}
 	lowest, err := rankdata.GetRankLowestScore(rank.rankConfigID)
 	if err != nil {
@@ -173,7 +177,7 @@ func handleSetScoreWhenHigher(rank *LogicRank, iArgs interface{}) (interface{}, 
 	}
 	req, ok := iArgs.(rankmodel.ScoreReq)
 	if !ok {
-		return nil, nil
+		return nil, fmt.Errorf("%w: got %T", ErrUnsupportedRequest, iArgs)
 	}
 	lowest, err := rankdata.GetRankLowestScore(rank.rankConfigID)
 	if err != nil {
@@ -215,7 +219,7 @@ func handleSetScoreWithTimeWhenHigher(rank *LogicRank, iArgs interface{}) (inter
 	}
 	req, ok := iArgs.(rankmodel.ScoreReq)
 	if !ok {
-		return nil, nil
+		return nil, fmt.Errorf("%w: got %T", ErrUnsupportedRequest, iArgs)
 	}
 	lowest, err := rankdata.GetRankLowestScore(rank.rankConfigID)
 	if err != nil {
@@ -254,28 +258,31 @@ func handleSetScoreWithTimeWhenHigher(rank *LogicRank, iArgs interface{}) (inter
 func handleBatchQuery(rank *LogicRank, iArgs interface{}) (interface{}, error) {
 	queries, ok := iArgs.([]Message)
 	if !ok {
-		return nil, nil
+		return nil, fmt.Errorf("batch query expects []Message, got %T", iArgs)
 	}
-	handlers := newMessageHandlers()
 	batchResponse := make([][]byte, len(queries))
+	var errs []error
 	for i, query := range queries {
 		var byteResponse []byte
-		if handler, ok := handlers[query.Type]; ok {
-			queryResponse, _ := handler(rank, query.Args)
-			if queryResponse == nil {
-				byteResponse = nil
-			} else {
+		if handler, ok := rank.handlers[query.Type]; ok {
+			queryResponse, err := handler(rank, query.Args)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("sub-request %d (%s): %w", i, query.Type, err))
+			} else if queryResponse != nil {
 				b, err := rankcodec.Marshal(queryResponse)
 				if err != nil {
-					byteResponse = nil
+					errs = append(errs, fmt.Errorf("sub-request %d (%s) marshal: %w", i, query.Type, err))
 				} else {
 					byteResponse = b
 				}
 			}
 		} else {
-			byteResponse = nil
+			errs = append(errs, fmt.Errorf("sub-request %d: unknown message type %s", i, query.Type))
 		}
 		batchResponse[i] = byteResponse
+	}
+	if len(errs) > 0 {
+		return batchResponse, fmt.Errorf("batch query failed with %d error(s): %v", len(errs), errs)
 	}
 	return batchResponse, nil
 }

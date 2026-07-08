@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jekymicro/jekymicro/rank/internal/const"
+	"github.com/jekymicro/jekymicro/rank/internal/rankconst"
 	rankmodel "github.com/jekymicro/jekymicro/rank/internal/model"
 	"github.com/jekymicro/jekymicro/pool"
 
@@ -40,14 +40,14 @@ func TestGetSaveDBRank(t *testing.T) {
 
 func TestOnTick(t *testing.T) {
 	rank := NewLogicRank("r1", "cfg1", 1, nil)
-	rank.status = rankconst.StatusOpening
-	rank.saveTick = 2
+	rank.status.Store(rankconst.StatusOpening)
+	rank.saveTick.Store(2)
 
 	onTick(rank)
-	assert.Equal(t, 1, rank.saveTick)
+	assert.Equal(t, int32(1), rank.saveTick.Load())
 
 	onTick(rank)
-	assert.Equal(t, RANK_SAVE_TICK, rank.saveTick)
+	assert.Equal(t, int32(defaultSaveIntervalTicks), rank.saveTick.Load())
 }
 
 func TestGoNextRound(t *testing.T) {
@@ -98,11 +98,11 @@ func TestGoNextRoundSuccess(t *testing.T) {
 	assert.Equal(t, 1, rank.GetPeriod())
 
 	// Previous period's list should have become lastRankList.
-	assert.Equal(t, 2, rank.GetLastRankList().Len())
-	assert.Equal(t, 0, rank.GetRankList().Len())
+	assert.Len(t, rank.GetLastRankList(), 2)
+	assert.Len(t, rank.GetRankList(), 0)
 
 	// Verify lastRankList retains the correct ordering.
-	val, found := rank.GetLastRankList().Get("a")
+	val, found := rank.lastRankList.Get("a")
 	assert.True(t, found)
 	assert.Equal(t, uint64(100), val.(*Item).Score)
 }

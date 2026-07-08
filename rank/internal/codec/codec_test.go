@@ -94,6 +94,18 @@ func TestScoreRespRoundTrip(t *testing.T) {
 	require.Equal(t, in, out)
 }
 
+func TestUnmarshalSizeLimit(t *testing.T) {
+	bigID := make([]byte, maxDecodeSize+1)
+	for i := range bigID {
+		bigID[i] = 'x'
+	}
+	in := rankmodel.RankItem{ID: string(bigID), Score: 1}
+	b, err := Marshal(in)
+	require.NoError(t, err)
+	var out rankmodel.RankItem
+	require.Error(t, Unmarshal(b, &out))
+}
+
 func TestStatusRespRoundTrip(t *testing.T) {
 	in := rankmodel.StatusResp{Status: 1, Period: 2, LeftTime: 3600}
 	b, err := Marshal(in)
